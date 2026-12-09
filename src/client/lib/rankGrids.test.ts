@@ -37,7 +37,8 @@ function tracker(name: string, keyword: string, lastScan: string | null, extra: 
   };
 }
 
-const state = (over: Partial<GridListState> = {}): GridListState => ({ ...DEFAULT_STATE, range: "all", ...over });
+// Most cases below use one-time trackers, so the helper starts on that tab (the page default is Scheduled).
+const state = (over: Partial<GridListState> = {}): GridListState => ({ ...DEFAULT_STATE, tab: "one_time", range: "all", ...over });
 
 describe("sort", () => {
   const a = tracker("Bravo Plumbing", "plumber", "2026-11-01T10:00:00Z");
@@ -102,13 +103,17 @@ describe("tabs, range and status filter", () => {
   const running = tracker("Six", "k", null, { latestScan: scan("2026-12-09T11:00:00Z", "polling", null), lastCompleted: scan("2026-11-09T11:00:00Z") });
   const all = [oneTime, scheduled, lastYear, fresh, failed, running];
 
+  it("opens on the Scheduled tab, where new (monthly by default) grids land", () => {
+    expect(DEFAULT_STATE.tab).toBe("scheduled");
+    expect(listGrids(all, { ...DEFAULT_STATE }, NOW).rows).toEqual([scheduled]);
+  });
   it("splits one-time and scheduled trackers with counts", () => {
     const r = listGrids(all, state(), NOW);
     expect(r.counts).toEqual({ one_time: 5, scheduled: 1 });
     expect(listGrids(all, state({ tab: "scheduled" }), NOW).rows).toEqual([scheduled]);
   });
   it("'This year' (the default) hides trackers last scanned before Jan 1 but keeps never-scanned ones", () => {
-    const r = listGrids(all, { ...DEFAULT_STATE }, NOW);
+    const r = listGrids(all, { ...DEFAULT_STATE, tab: "one_time" }, NOW);
     expect(r.rows.map((t) => t.business.name)).not.toContain("Three");
     expect(r.rows.map((t) => t.business.name)).toContain("Four");
     expect(inRange(lastYear, "all", NOW)).toBe(true);

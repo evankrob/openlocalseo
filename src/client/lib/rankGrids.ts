@@ -22,7 +22,9 @@ export type GridListState = {
 
 export const PAGE_SIZE = 25;
 
-export const DEFAULT_STATE: GridListState = { tab: "one_time", range: "this_year", status: "all", search: "", sort: "last_scan", dir: "desc", page: 1 };
+// Opens on Scheduled: new grids are monthly by default (TrackerNew), so that is where most grids
+// live and where a grid you just created shows up.
+export const DEFAULT_STATE: GridListState = { tab: "scheduled", range: "this_year", status: "all", search: "", sort: "last_scan", dir: "desc", page: 1 };
 
 export const DATE_RANGES: Array<{ value: DateRange; label: string }> = [
   { value: "this_year", label: "This year" },

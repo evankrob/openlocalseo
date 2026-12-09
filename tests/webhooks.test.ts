@@ -1,8 +1,12 @@
 // Signed scan.completed webhook: payload, signature, once-only firing, retries,
-// failed scans, the settings API (masked secret) and the test event.
+// recovery of lost queue messages, failed scans, the settings API (masked
+// secret, no secret in logs) and the test event.
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { AppError } from "@/shared/errors";
 import { at, must } from "@/shared/assert";
 import type { TrackerId, WorkspaceId } from "@/shared/ids";
 import { WEBHOOK_MAX_ATTEMPTS, type ScanCompletedPayload } from "@/shared/webhooks";
@@ -22,7 +26,8 @@ import { DLQ_QUEUE } from "@/worker/scans/failed";
 import type { ScanJob } from "@/worker/scans/jobs";
 import { handleScanJob } from "@/worker/scans/process";
 import { createScan } from "@/worker/scans/service";
-import { enqueueScanCompletedSafely, saveWebhookSettings } from "@/worker/webhooks";
+import { errorForLog } from "@/worker/lib";
+import { STALE_PENDING_SECONDS, enqueueScanCompletedSafely, redispatchStaleWebhooks, saveWebhookSettings } from "@/worker/webhooks";
 import { createHarness, getScan, seedTracker, seedWorkspace, type Harness } from "./helpers/harness";
 import { business, client } from "./helpers/http";
 
@@ -30,13 +35,39 @@ const URL_OK = "https://hooks.example.com/olseo";
 const SECRET = "whsec_test_0123456789abcdef";
 const ORIGIN = "https://seo.example.com";
 
-/** The receiver-side check from the README, verbatim in spirit (Node crypto, not WebCrypto). */
-function verify(secret: string, headers: Record<string, string>, rawBody: string, nowSeconds: number, toleranceSeconds = 300): boolean {
-  const timestamp = Number(headers[TIMESTAMP_HEADER]);
-  if (!Number.isInteger(timestamp) || Math.abs(nowSeconds - timestamp) > toleranceSeconds) return false;
-  const expected = createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex");
-  const given = (headers[SIGNATURE_HEADER] ?? "").replace(/^v1=/, "");
-  return given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+type Verifier = (secret: string, headers: Record<string, string>, rawBody: string) => unknown;
+
+/** The receiver-side verifier exactly as published in the README's js block, so the docs are tested. */
+function readmeVerifier(): Verifier {
+  const readme = readFileSync(join(process.cwd(), "README.md"), "utf8");
+  const block = must(/```js\n([\s\S]*?function verifyOpenLocalSeo[\s\S]*?)```/.exec(readme)?.[1], "README verifier snippet");
+  const body = block.replace(/^import .*$/m, "").replace(/^export /m, "");
+  const build = new Function("createHmac", "timingSafeEqual", "Buffer", `${body}\nreturn verifyOpenLocalSeo;`) as (...deps: unknown[]) => Verifier;
+  return build(createHmac, timingSafeEqual, Buffer);
+}
+const readmeVerify = readmeVerifier();
+
+/** Runs the README verifier at `nowSeconds`, with Node-style lower-case header names. */
+function verify(secret: string, headers: Record<string, string>, rawBody: string, nowSeconds: number): unknown {
+  const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+  const clock = vi.spyOn(Date, "now").mockReturnValue(nowSeconds * 1000);
+  try {
+    return readmeVerify(secret, lower, rawBody);
+  } finally {
+    clock.mockRestore();
+  }
+}
+
+/** Captures everything written to the console while `fn` runs. */
+async function captureLogs(fn: () => Promise<unknown>): Promise<string> {
+  const logs: unknown[] = [];
+  const spies = (["log", "info", "warn", "error"] as const).map((m) => vi.spyOn(console, m).mockImplementation((...args) => void logs.push(args)));
+  try {
+    await fn();
+  } finally {
+    spies.forEach((s) => s.mockRestore());
+  }
+  return JSON.stringify(logs);
 }
 
 type Sent = { url: string; secret: string; delivery: SignedDelivery };
@@ -97,11 +128,36 @@ describe("signature", () => {
     expect(JSON.stringify(headers)).not.toContain(SECRET);
 
     const nowSeconds = now.getTime() / 1000;
-    expect(verify(SECRET, headers, body, nowSeconds)).toBe(true);
-    expect(verify("wrong-secret-0123456789", headers, body, nowSeconds)).toBe(false);
-    expect(verify(SECRET, headers, body.replace("evt_1", "evt_2"), nowSeconds)).toBe(false);
-    // a replay outside the tolerance window is rejected
-    expect(verify(SECRET, headers, body, nowSeconds + 301)).toBe(false);
+    // the README verifier returns the authenticated event (dedupe on its id)
+    expect(verify(SECRET, headers, body, nowSeconds)).toEqual({ id: "evt_1", event: "scan.completed" });
+    expect(verify("wrong-secret-0123456789", headers, body, nowSeconds)).toBeNull();
+    expect(verify(SECRET, headers, body.replace("evt_1", "evt_2"), nowSeconds)).toBeNull();
+    // a replay outside the tolerance window is rejected, both directions
+    expect(verify(SECRET, headers, body, nowSeconds + 301)).toBeNull();
+    expect(verify(SECRET, headers, body, nowSeconds - 301)).toBeNull();
+    expect(verify(SECRET, headers, body, nowSeconds + 299)).not.toBeNull();
+  });
+
+  it("the README verifier returns null, never throws, on malformed signatures and timestamps", async () => {
+    const ts = 1796848400;
+    const body = JSON.stringify({ id: "evt_1" });
+    const good = await signWebhook(SECRET, ts, body);
+    const at0 = (signature: string, timestamp = String(ts)) => verify(SECRET, { [TIMESTAMP_HEADER]: timestamp, [SIGNATURE_HEADER]: signature }, body, ts);
+    expect(at0(`v1=${good}`)).toEqual({ id: "evt_1" });
+    for (const bad of [
+      good, // missing the v1= prefix
+      `v2=${good}`,
+      `v1=${good.toUpperCase()}`,
+      `v1=${good.slice(0, 63)}`,
+      `v1=${good}0`,
+      `v1=é${good.slice(1)}`, // same JS length, different byte length: used to throw in timingSafeEqual
+      `v1=${"€".repeat(64)}`,
+      "",
+    ]) {
+      expect(() => at0(bad), JSON.stringify(bad)).not.toThrow();
+      expect(at0(bad), JSON.stringify(bad)).toBeNull();
+    }
+    for (const badTs of ["", "abc", "1e9", "-1", `${ts}.0`, ` ${ts}`]) expect(at0(`v1=${good}`, badTs), badTs).toBeNull();
   });
 
   it("throws on a non-2xx answer (or redirect), and refuses non-https / internal URLs outside local_noauth", async () => {
@@ -119,6 +175,9 @@ describe("signature", () => {
     const ok = vi.fn(async () => new Response("", { status: 200 }));
     const local = createSignedWebhookSender({ fetchImpl: ok as unknown as typeof fetch, allowLocal: true });
     await local("http://127.0.0.1:8787/hook", SECRET, { id: "e", event: "scan.completed", body: "{}" });
+    expect(ok).toHaveBeenCalledTimes(1);
+    // the local exception is loopback only: a remote http host is refused before any request
+    await expect(local("http://example.com/hook", SECRET, { id: "e", event: "scan.completed", body: "{}" })).rejects.toThrow(/https/);
     expect(ok).toHaveBeenCalledTimes(1);
   });
 });
@@ -302,6 +361,111 @@ describe("scan.completed firing", () => {
   });
 });
 
+describe("recovery of lost queue messages", () => {
+  beforeEach(() => setup());
+
+  it("an event whose enqueue failed (queue outage) is re-queued by the sweep after an hour and delivered", async () => {
+    await enable();
+    const send = h.queue.send.bind(h.queue);
+    let queueDown = true;
+    h.queue.send = async (job, options) => {
+      if (job.type === "webhook_deliver" && queueDown) throw new Error("Queue send failed: service unavailable");
+      return send(job, options);
+    };
+    const scanId = await runScan();
+    expect((await getScan(h.db, scanId)).status).toBe("completed");
+    expect(sent).toEqual([]);
+    expect(await deliveries()).toMatchObject([{ scanId, status: "pending", attempts: 0 }]);
+
+    queueDown = false;
+    // a second enqueue for the same scan cannot help (the event row already exists) ...
+    await enqueueScanCompletedSafely(h.deps, scanId);
+    expect(h.queue.messages).toEqual([]);
+    // ... and the sweep leaves fresh rows alone
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ requeued: 0, failed: 0 });
+
+    h.clock.now += (STALE_PENDING_SECONDS + 1) * 1000;
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ requeued: 1, failed: 0 });
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ requeued: 0, failed: 0 }); // claimed: not queued twice
+    await h.queue.drain(h.deps);
+    expect(sent).toHaveLength(1);
+    expect(await deliveries()).toMatchObject([{ scanId, status: "delivered", attempts: 1 }]);
+  });
+
+  it("a stale event with a lost retry gets its next attempt; one out of attempts is failed; test rows are ignored", async () => {
+    await enable();
+    const scanId = await runScan();
+    const old = new Date(h.clock.now - 2 * STALE_PENDING_SECONDS * 1000).toISOString();
+    await h.db.update(webhookDeliveries).set({ status: "pending", attempts: 2, updatedAt: old }).where(eq(webhookDeliveries.scanId, scanId));
+    await h.db.insert(webhookDeliveries).values([
+      { id: "evt_spent", workspaceId: ws, scanId: null, event: "scan.completed", payload: "{}", status: "pending", attempts: WEBHOOK_MAX_ATTEMPTS, updatedAt: old },
+      { id: "evt_test", workspaceId: ws, scanId: null, event: "scan.completed", test: true, payload: "{}", status: "pending", attempts: 0, updatedAt: old },
+    ]);
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ requeued: 1, failed: 1 });
+    expect(h.queue.messages.map((m) => m.job)).toEqual([{ type: "webhook_deliver", deliveryId: expect.stringMatching(/^evt_/), attempt: 3 }]);
+    await h.queue.drain(h.deps);
+    const rows = await deliveries();
+    expect(rows.find((r) => r.scanId === scanId)).toMatchObject({ status: "delivered", attempts: 3 });
+    expect(rows.find((r) => r.id === "evt_spent")).toMatchObject({ status: "failed" });
+    expect(rows.find((r) => r.id === "evt_test")).toMatchObject({ status: "pending" });
+  });
+});
+
+describe("no secrets in logs on failed writes", () => {
+  it("errorForLog drops a query error's bound params", () => {
+    const error = new Error(`Failed query: insert into "webhook_settings" values (?, ?)\nparams: ws-1,${URL_OK},${SECRET}`, { cause: new Error(`SQLITE_CONSTRAINT params: ${SECRET}`) });
+    const safe = JSON.stringify(errorForLog(error));
+    expect(safe).toContain("Failed query");
+    expect(safe).toContain("params: [redacted]");
+    expect(safe).not.toContain(SECRET);
+    expect(safe).not.toContain(URL_OK);
+  });
+
+  it("a failed settings write (foreign key) answers a generic error and logs neither the URL nor the secret", async () => {
+    await setup();
+    let thrown: unknown;
+    const logged = await captureLogs(async () => {
+      thrown = await saveWebhookSettings(h.deps, "no-such-workspace", { enabled: true, url: URL_OK, secret: SECRET }, ORIGIN).catch((e: unknown) => e);
+    });
+    expect(thrown).toBeInstanceOf(AppError);
+    expect(thrown).toMatchObject({ code: "INTERNAL_ERROR", message: "Could not save the webhook settings" });
+    expect(logged).toContain("webhook.settings-save-failed");
+    expect(logged).toContain("params: [redacted]");
+    expect(logged).not.toContain(URL_OK);
+    expect(logged).not.toContain(SECRET);
+  });
+
+  it("over HTTP: a failing settings write answers 500 with a generic message and nothing secret is logged", async () => {
+    h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
+    const { call } = client(h);
+    await call("GET", "/api/me"); // creates the local workspace
+    await h.db.run(sql`CREATE TRIGGER fail_webhook_settings BEFORE INSERT ON webhook_settings BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+    let res: Awaited<ReturnType<typeof call>> | undefined;
+    const logged = await captureLogs(async () => {
+      res = await call("PUT", "/api/webhook-settings", { enabled: true, url: URL_OK, secret: SECRET });
+    });
+    expect(res?.status).toBe(500);
+    expect(res?.json).toEqual({ error: { code: "INTERNAL_ERROR", message: "Could not save the webhook settings" } });
+    expect(logged).not.toContain(URL_OK);
+    expect(logged).not.toContain(SECRET);
+  });
+
+  it("the API's unhandled-error log never contains a failed query's params", async () => {
+    h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
+    const { call } = client(h);
+    await call("GET", "/api/me");
+    await h.db.run(sql`CREATE TRIGGER fail_businesses BEFORE INSERT ON businesses BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+    let status = 0;
+    const logged = await captureLogs(async () => {
+      status = (await call("POST", "/api/businesses", { ...business, name: "MARKER-c0ffee-param" })).status;
+    });
+    expect(status).toBe(500);
+    expect(logged).toContain("unhandled");
+    expect(logged).toContain("params: [redacted]");
+    expect(logged).not.toContain("MARKER-c0ffee-param");
+  });
+});
+
 describe("webhook settings API", () => {
   afterEach(() => vi.restoreAllMocks());
 
@@ -339,15 +503,20 @@ describe("webhook settings API", () => {
     expect((await call("PUT", "/api/webhook-settings", { url: "" })).json).toMatchObject({ enabled: false, url: null });
   });
 
-  it("local_noauth accepts an http://localhost receiver; other modes require public https", async () => {
+  it("local_noauth accepts loopback receivers only; any other destination needs public https", async () => {
     await setup({ env: { AUTH_MODE: "local_noauth" } });
-    await expect(saveWebhookSettings(h.deps, ws, { url: "http://localhost:8788/hook" }, null)).resolves.toMatchObject({ url: "http://localhost:8788/hook" });
+    for (const url of ["http://localhost:8788/hook", "http://127.0.0.1:9/x", "http://[::1]:8788/x", "https://localhost/x", URL_OK]) {
+      await expect(saveWebhookSettings(h.deps, ws, { url }, null), url).resolves.toMatchObject({ url });
+    }
+    for (const url of ["http://example.com/hook", "http://hooks.example.com:8788/x", "http://10.0.0.5/x", "http://192.168.1.2/x", "https://10.0.0.5/x", "ftp://localhost/x", "http://user:pw@localhost/x"]) {
+      await expect(saveWebhookSettings(h.deps, ws, { url }, null), url).rejects.toBeInstanceOf(AppError);
+    }
     await setup({ env: { AUTH_MODE: "hosted" } });
     await expect(saveWebhookSettings(h.deps, ws, { url: "http://localhost:8788/hook" }, null)).rejects.toThrow(/https/);
     await expect(saveWebhookSettings(h.deps, ws, { url: "https://localhost/hook" }, null)).rejects.toThrow(/public/);
   });
 
-  it("sends a signed test event built from the latest completed scan, and logs it", async () => {
+  it("sends a signed test event with sample data (never a real scan) to the saved URL, and logs it", async () => {
     h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     sent = [];
     h.deps.webhookSender = async (url, secret, delivery) => {
@@ -358,20 +527,24 @@ describe("webhook settings API", () => {
     expect((await call("POST", "/api/webhook-settings/test")).status).toBe(400); // nothing configured yet
     await call("PUT", "/api/webhook-settings", { url: URL_OK, secret: SECRET }); // not enabled: test still allowed
 
-    // no completed scan yet: a sample payload
     const sample = await call("POST", "/api/webhook-settings/test");
-    expect(sample.json).toMatchObject({ delivered: true, statusCode: 202, error: null });
-    expect(JSON.parse(at(sent, 0).delivery.body)).toMatchObject({ event: "scan.completed", test: true, data: { scan: { id: "sample-scan" } } });
+    expect(sample.json).toMatchObject({ url: URL_OK, delivered: true, statusCode: 202, error: null });
+    expect(at(sent, 0).url).toBe(URL_OK);
+    expect(JSON.parse(at(sent, 0).delivery.body)).toMatchObject({ event: "scan.completed", test: true, data: { scan: { id: "sample-scan", url: null } } });
 
-    // with a scan: the real data, test: true, and the scan link from the saved origin
+    // even with a completed scan, the test carries sample data only
     const biz = await call("POST", "/api/businesses", business);
     const tracker = await call("POST", "/api/trackers", { businessId: biz.json.id, keyword: "coffee shop", gridSize: 3 });
-    const run = await call("POST", `/api/trackers/${tracker.json.id}/scans`, {});
+    await call("POST", `/api/trackers/${tracker.json.id}/scans`, {});
     await h.queue.drain(h.deps);
-    const real = await call("POST", "/api/webhook-settings/test");
-    expect(real.json.delivered).toBe(true);
+    // the test goes to the saved URL, never to an unsaved one (the request has no body to override it)
+    const other = "https://other.example.com/hook";
+    await call("PUT", "/api/webhook-settings", { url: other });
+    expect((await call("POST", "/api/webhook-settings/test", { url: URL_OK })).json).toMatchObject({ url: other, delivered: true });
+    expect(at(sent, 1).url).toBe(other);
     const payload = JSON.parse(at(sent, 1).delivery.body) as ScanCompletedPayload;
-    expect(payload).toMatchObject({ test: true, data: { scan: { id: run.json.scanId, url: `http://localhost:5173/scans/${run.json.scanId}` }, keyword: "coffee shop" } });
+    expect(payload).toMatchObject({ test: true, data: { scan: { id: "sample-scan" }, business: { name: "Sample Business" }, keyword: "sample keyword" } });
+    expect(at(sent, 1).delivery.body).not.toContain(business.name);
     // disabled: the scan itself fired nothing
     expect(sent).toHaveLength(2);
 

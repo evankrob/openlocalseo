@@ -9,9 +9,11 @@
 //   (WEBHOOK_RETRY_DELAYS_SECONDS) up to WEBHOOK_MAX_ATTEMPTS; the body and
 //   event id stay the same, the timestamp and signature are fresh each time.
 // - At-least-once: a crash right after a send can repeat it; receivers dedupe
-//   on the event id.
+//   on the event id in the signed body. A lost queue message (failed enqueue,
+//   crash) leaves the event pending; the daily Cron re-queues it
+//   (redispatchStaleWebhooks).
 // - The URL and the secret are never logged.
-import { and, count, desc, eq } from "drizzle-orm";
+import { and, asc, count, desc, eq, lt } from "drizzle-orm";
 import { AppError } from "@/shared/errors";
 import {
   WEBHOOK_MAX_ATTEMPTS,
@@ -24,7 +26,7 @@ import {
 } from "@/shared/webhooks";
 import type { Db } from "./db";
 import { businesses, scanPoints, scans, trackers, webhookDeliveries, webhookSettings } from "./db/schema";
-import { newId, nowIso, randomToken } from "./lib";
+import { errorForLog, newId, nowIso, randomToken } from "./lib";
 import { WEBHOOK_TIMEOUT_MS } from "./notify";
 import { WebhookHttpError, signedWebhookUrlProblem, type SignedWebhookSender } from "./notify/signed";
 import type { ScanQueue } from "./scans/jobs";
@@ -108,10 +110,17 @@ export async function saveWebhookSettings(
   }
   if (enabled && !secret) throw new AppError("VALIDATION_ERROR", "Set or generate a signing secret before turning the webhook on");
   const values = { enabled, url, secret, appOrigin: appOrigin ?? current?.appOrigin ?? null, updatedAt: nowIso(deps.now?.()) };
-  await deps.db
-    .insert(webhookSettings)
-    .values({ workspaceId, ...values })
-    .onConflictDoUpdate({ target: webhookSettings.workspaceId, set: values });
+  try {
+    await deps.db
+      .insert(webhookSettings)
+      .values({ workspaceId, ...values })
+      .onConflictDoUpdate({ target: webhookSettings.workspaceId, set: values });
+  } catch (error) {
+    // The failed query's message lists its parameters (the URL and the secret):
+    // log a reduced error and answer with a generic one.
+    console.error("webhook.settings-save-failed", { workspaceId, error: errorForLog(error) });
+    throw new AppError("INTERNAL_ERROR", "Could not save the webhook settings");
+  }
   const view = await getWebhookSettings(deps.db, workspaceId);
   return generated ? { ...view, secret: generated } : view;
 }
@@ -205,7 +214,8 @@ export async function enqueueScanCompletedSafely(deps: WebhookDeps, scanId: stri
     if (inserted.length === 0) return;
     await deps.queue.send({ type: "webhook_deliver", deliveryId: id, attempt: 1 });
   } catch (error) {
-    console.error("webhook.enqueue-failed", { scanId, message: error instanceof Error ? error.message : "unknown error" });
+    // A stored event whose job could not be queued is picked up by redispatchStaleWebhooks.
+    console.error("webhook.enqueue-failed", { scanId, error: errorForLog(error) });
   }
 }
 
@@ -282,15 +292,72 @@ export async function failWebhookDelivery(db: Db, deliveryId: string, reason: st
   return won.length > 0;
 }
 
-// ---- test event -------------------------------------------------------------------
-
-export type TestEventResult = { deliveryId: string; delivered: boolean; statusCode: number | null; error: string | null };
+// ---- recovery ---------------------------------------------------------------------
 
 /**
- * "Send test event": one immediate, signed scan.completed with `test: true`,
- * built from the workspace's latest completed scan (or a sample when there is
- * none). Not retried; recorded in the delivery log. Works while disabled, so
- * a receiver can be checked before the hook is turned on.
+ * A pending event untouched for this long has lost its queue message (the
+ * enqueue failed, or a job crashed after its attempt): the longest legitimate
+ * wait is the last backoff step (30 min).
+ */
+export const STALE_PENDING_SECONDS = 3600;
+const SWEEP_BATCH = 100;
+
+/**
+ * Daily-Cron safety net: re-queues stale pending events (next attempt) and
+ * fails those already out of attempts. Bounded per run; idempotent (each row
+ * is claimed by bumping updated_at, so a second sweep waits another hour).
+ */
+export async function redispatchStaleWebhooks(deps: WebhookDeps): Promise<{ requeued: number; failed: number }> {
+  const now = deps.now?.() ?? new Date();
+  const cutoff = nowIso(new Date(now.getTime() - STALE_PENDING_SECONDS * 1000));
+  const stale = await deps.db
+    .select({ id: webhookDeliveries.id, attempts: webhookDeliveries.attempts, updatedAt: webhookDeliveries.updatedAt })
+    .from(webhookDeliveries)
+    .where(and(eq(webhookDeliveries.status, "pending"), eq(webhookDeliveries.test, false), lt(webhookDeliveries.updatedAt, cutoff)))
+    .orderBy(asc(webhookDeliveries.updatedAt))
+    .limit(SWEEP_BATCH);
+  let requeued = 0;
+  let failed = 0;
+  for (const row of stale) {
+    const unchanged = and(
+      eq(webhookDeliveries.id, row.id),
+      eq(webhookDeliveries.status, "pending"),
+      eq(webhookDeliveries.attempts, row.attempts),
+      eq(webhookDeliveries.updatedAt, row.updatedAt ?? ""),
+    );
+    if (row.attempts >= WEBHOOK_MAX_ATTEMPTS) {
+      const done = await deps.db
+        .update(webhookDeliveries)
+        .set({ status: "failed", lastError: "Gave up: retry was lost", updatedAt: nowIso(now) })
+        .where(unchanged)
+        .returning({ id: webhookDeliveries.id });
+      failed += done.length;
+      continue;
+    }
+    const claimed = await deps.db.update(webhookDeliveries).set({ updatedAt: nowIso(now) }).where(unchanged).returning({ id: webhookDeliveries.id });
+    if (claimed.length === 0) continue;
+    await deps.queue.send({ type: "webhook_deliver", deliveryId: row.id, attempt: row.attempts + 1 });
+    requeued++;
+  }
+  return { requeued, failed };
+}
+
+// ---- test event -------------------------------------------------------------------
+
+export type TestEventResult = {
+  deliveryId: string;
+  /** The saved URL the test went to (the admin already sees it in the settings). */
+  url: string;
+  delivered: boolean;
+  statusCode: number | null;
+  error: string | null;
+};
+
+/**
+ * "Send test event": one immediate, signed scan.completed with `test: true`
+ * and synthetic data (never a real scan: the endpoint may not be the final
+ * one yet), sent to the *saved* URL and secret. Not retried; recorded in the
+ * delivery log. Works while disabled, so a receiver can be checked first.
  */
 export async function sendTestWebhook(deps: WebhookDeps, workspaceId: string): Promise<TestEventResult> {
   const settings = await loadSettings(deps.db, workspaceId);
@@ -298,14 +365,7 @@ export async function sendTestWebhook(deps: WebhookDeps, workspaceId: string): P
   if (!deps.webhookSender) throw new AppError("VALIDATION_ERROR", "Webhook sending is not available here");
   const id = newEventId();
   const now = nowIso(deps.now?.());
-  const meta = { id, timestamp: now, test: true, appOrigin: settings.appOrigin };
-  const [latest] = await deps.db
-    .select({ id: scans.id })
-    .from(scans)
-    .where(and(eq(scans.workspaceId, workspaceId), eq(scans.status, "completed")))
-    .orderBy(desc(scans.completedAt))
-    .limit(1);
-  const payload = (latest && (await buildScanCompletedPayload(deps.db, latest.id, meta))) ?? samplePayload(meta);
+  const payload = samplePayload({ id, timestamp: now, test: true });
   const row: DeliveryRow = {
     id,
     workspaceId,
@@ -332,7 +392,7 @@ export async function sendTestWebhook(deps: WebhookDeps, workspaceId: string): P
       updatedAt: nowIso(deps.now?.()),
     })
     .where(eq(webhookDeliveries.id, id));
-  return { deliveryId: id, delivered: outcome.ok, statusCode: outcome.status, error: outcome.ok ? null : outcome.error };
+  return { deliveryId: id, url: settings.url, delivered: outcome.ok, statusCode: outcome.status, error: outcome.ok ? null : outcome.error };
 }
 
 function samplePayload(meta: { id: string; timestamp: string; test: boolean }): ScanCompletedPayload {

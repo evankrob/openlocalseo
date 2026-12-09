@@ -197,7 +197,7 @@ Alerts show up under **Alerts** (with an unread count in the sidebar and on the 
 
 A signed JSON `POST` to your own endpoint whenever a scan **completes**, so a finished scan can start something else (for example a monthly client-report flow). It fires for manual, scheduled (monthly Cron) and MCP scans; a **failed scan never fires**. It is separate from the Slack-style alert webhook above, which stays unsigned text.
 
-**Setup.** Settings -> **Scan webhook** (admins only): enter the endpoint URL (https on a public host), paste a signing secret of 16+ characters or click **Generate** (a generated secret is shown once; afterwards only its last 4 characters are shown, e.g. `••••3f9a`), tick **Webhook on**, save. **Send test event** posts one signed event right away (it works before the hook is switched on). The same card lists the last 10 deliveries with their status, attempts and last HTTP answer. API: `GET`/`PUT /api/webhook-settings` (`{ enabled, url, secret | generateSecret }`), `POST /api/webhook-settings/test`. In `local_noauth` mode (loopback only) `http://localhost` receivers are also accepted, for trying it against a local server.
+**Setup.** Settings -> **Scan webhook** (admins only): enter the endpoint URL (https on a public host), paste a signing secret of 16+ characters or click **Generate** (a generated secret is shown once; afterwards only its last 4 characters are shown, e.g. `••••3f9a`), tick **Webhook on**, save. **Send test event** posts one signed event with sample data (never a real scan) to the *saved* URL right away; it works before the hook is switched on, and is disabled while the form has unsaved changes. The same card lists the last 10 deliveries with their status, attempts and last HTTP answer. API: `GET`/`PUT /api/webhook-settings` (`{ enabled, url, secret | generateSecret }`), `POST /api/webhook-settings/test`. In `local_noauth` mode (itself loopback only) a receiver on this machine (`localhost`, `127.x.x.x`, `[::1]`, http or https) is also accepted, for trying it against a local server; any other destination still needs https on a public host.
 
 The secret is stored in D1 (it has to be: it signs every request), is never returned by the API after it is set and is never logged; neither is the URL.
 
@@ -237,28 +237,33 @@ X-OpenLocalSEO-Signature: v1=82fc61a0...  (64 hex chars)
 }
 ```
 
-`trigger` is `manual`, `schedule` or `mcp`. Metrics are as in [How scans work](#how-scans-work) (`arp`/`atrp` can be `null` when nothing was found; `scannedPoints` excludes skipped points). `scan.url` links to the scan in the app, using the address the settings were last saved from; it is `null` if unknown. Test events have `"test": true` and use your latest completed scan (or sample data when there is none), so ignore them in production flows.
+`trigger` is `manual`, `schedule` or `mcp`. Metrics are as in [How scans work](#how-scans-work) (`arp`/`atrp` can be `null` when nothing was found; `scannedPoints` excludes skipped points). `scan.url` links to the scan in the app, using the address the settings were last saved from; it is `null` if unknown. Test events have `"test": true` and sample data, so ignore them in production flows.
 
-**Verifying the signature.** The signature is `v1=` + hex HMAC-SHA256 of `"<timestamp>.<raw request body>"` keyed with your secret. Check it against the **raw** body (before JSON parsing), compare in constant time, and reject timestamps more than 5 minutes from your clock to stop replays. Node:
+**Verifying the signature.** The signature is `v1=` + 64 lowercase hex characters: HMAC-SHA256 of `"<timestamp>.<raw request body>"` keyed with your secret, where `<timestamp>` is the `X-OpenLocalSEO-Timestamp` header exactly as sent. Check the header formats first, check the HMAC against the **raw** body (before JSON parsing) in constant time, and reject timestamps more than 5 minutes from your clock to stop replays. Only the timestamp and the body are signed, so take the event id from the verified body, not from a header. Node:
 
 ```js
 import { createHmac, timingSafeEqual } from "node:crypto";
 
+/** The parsed event when the request is authentic and fresh, otherwise null. Never throws on bad input. */
 export function verifyOpenLocalSeo(secret, headers, rawBody, toleranceSeconds = 300) {
-  const timestamp = Number(headers["x-openlocalseo-timestamp"]);
-  if (!Number.isInteger(timestamp) || Math.abs(Date.now() / 1000 - timestamp) > toleranceSeconds) return false;
-  const expected = "v1=" + createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex");
-  const given = String(headers["x-openlocalseo-signature"] ?? "");
-  return given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+  const timestamp = String(headers["x-openlocalseo-timestamp"] ?? "");
+  const signature = String(headers["x-openlocalseo-signature"] ?? "");
+  if (!/^[0-9]{1,12}$/.test(timestamp) || !/^v1=[0-9a-f]{64}$/.test(signature)) return null;
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > toleranceSeconds) return null;
+  const expected = createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest(); // 32 bytes
+  if (!timingSafeEqual(Buffer.from(signature.slice(3), "hex"), expected)) return null;
+  return JSON.parse(rawBody); // authenticated: dedupe on event.id
 }
 
 // Express: app.post("/hooks/olseo", express.raw({ type: "application/json" }), (req, res) => {
-//   if (!verifyOpenLocalSeo(process.env.OLSEO_WEBHOOK_SECRET, req.headers, req.body.toString("utf8"))) return res.sendStatus(401);
-//   const event = JSON.parse(req.body); ... res.sendStatus(200);
+//   const event = verifyOpenLocalSeo(process.env.OLSEO_WEBHOOK_SECRET, req.headers, req.body.toString("utf8"));
+//   if (!event) return res.sendStatus(401);
+//   if (alreadyProcessed(event.id)) return res.sendStatus(200); // retries resend the same id
+//   ... res.sendStatus(200);
 // });
 ```
 
-**Delivery and retries.** Each completed scan creates exactly one event (one row per scan and event, created only by the step that finishes the scan, so queue redelivery cannot duplicate it). Delivery runs as its own queue job, so a slow or broken receiver never delays or fails the scan. Any 2xx answer is success; anything else (including a redirect, a network error or the 5 second timeout) is retried after **30 s, 2 min, 10 min and 30 min**, 5 attempts in all, then the event is marked `failed`. Every attempt resends the **same body and event id** with a fresh timestamp and signature. Delivery is at-least-once (a crash right after a send can repeat it), so **dedupe on `X-OpenLocalSEO-Delivery` / `id`**. If the webhook is switched off while an event is waiting for a retry, the event is marked failed instead of sent. There is no `scan.failed` event yet.
+**Delivery and retries.** Each completed scan creates exactly one event (one row per scan and event, created only by the step that finishes the scan, so queue redelivery cannot duplicate it). Delivery runs as its own queue job, so a slow or broken receiver never delays or fails the scan. Any 2xx answer is success; anything else (including a redirect, a network error or the 5 second timeout) is retried after **30 s, 2 min, 10 min and 30 min**, 5 attempts in all, then the event is marked `failed`. Every attempt resends the **same body and event id** with a fresh timestamp and signature. Delivery is at-least-once (a crash right after a send can repeat it), so **dedupe on the `id` of the verified body** (`X-OpenLocalSEO-Delivery` carries the same value for logging, but it is not signed). If queueing a delivery fails (a queue outage) or a retry is lost, the event stays `pending`, and the daily Cron re-queues events that have been pending for over an hour, so it is sent late rather than lost. If the webhook is switched off while an event is waiting, the event is marked failed instead of sent. There is no `scan.failed` event yet.
 
 ## Profile & review tracking
 

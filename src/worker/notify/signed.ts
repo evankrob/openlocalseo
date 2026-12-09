@@ -15,7 +15,7 @@ export const SIGNATURE_VERSION = "v1";
 export const USER_AGENT = "OpenLocalSEO-Webhook/1";
 
 export type SignedDelivery = {
-  /** Event id, also sent as X-OpenLocalSEO-Delivery so receivers can dedupe. */
+  /** Event id, also sent as X-OpenLocalSEO-Delivery (unsigned, for logs; receivers dedupe on the signed body's id). */
   id: string;
   event: string;
   /** The exact JSON body; signed byte for byte. */
@@ -43,21 +43,30 @@ export async function signWebhook(secret: string, timestamp: number, body: strin
   return hex(await crypto.subtle.sign("HMAC", key, enc.encode(`${timestamp}.${body}`)));
 }
 
-/**
- * The URL rule for signed webhooks. Same as alert webhooks (https, public host)
- * except in local_noauth mode, which is loopback-only, where http and localhost
- * receivers are allowed so the hook can be tried against a local echo server.
- */
-export function signedWebhookUrlProblem(value: string, allowLocal: boolean): string | null {
-  if (!allowLocal) return webhookUrlProblem(value);
+const LOOPBACK_HOST = /^(localhost|127(\.\d{1,3}){3}|::1)$/i;
+
+/** True for http(s) URLs on this machine (localhost, 127.0.0.0/8, ::1), without credentials. */
+function isLoopbackUrl(value: string): boolean {
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:" && url.protocol !== "http:") return "Webhook URL must use http or https";
-    if (url.username || url.password) return "Webhook URL must not contain credentials";
-    return null;
+    if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+    if (url.username || url.password) return false;
+    return LOOPBACK_HOST.test(url.hostname.replace(/^\[|\]$/g, ""));
   } catch {
-    return "Webhook URL is not a valid URL";
+    return false;
   }
+}
+
+/**
+ * The URL rule for signed webhooks: the alert-webhook rule (https, public
+ * host). Only in local_noauth mode (itself loopback-only) is one more kind of
+ * URL accepted: a loopback receiver over http or https, to try the hook
+ * against a local echo server. Any other destination still needs public https,
+ * so local scan data never leaves the machine in plaintext.
+ */
+export function signedWebhookUrlProblem(value: string, allowLocal: boolean): string | null {
+  if (allowLocal && isLoopbackUrl(value)) return null;
+  return webhookUrlProblem(value);
 }
 
 export function createSignedWebhookSender(options: {

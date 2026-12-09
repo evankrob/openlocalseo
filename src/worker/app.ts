@@ -32,6 +32,7 @@ import { listFailedJobs, retryScan } from "./ops";
 import { buildRules, createRateLimiter, enforceRateLimit, throttleApiKey, throttleScans } from "./ratelimit";
 import { createWebhookSender } from "./notify";
 import { createSignedWebhookSender } from "./notify/signed";
+import { errorForLog } from "./lib";
 import { getWebhookSettings, saveWebhookSettings, sendTestWebhook } from "./webhooks";
 import { createShare, getBranding, getPublicPointResults, getPublicReport, listShares, revokeShare, saveBranding } from "./reports";
 import { orderRoutes, type RouteDef } from "./routes";
@@ -629,7 +630,8 @@ export function createApp(options: AppOptions = {}) {
       }
       return c.json({ error: { code: error.code, message: error.message } }, ERROR_STATUS[error.code] as 400);
     }
-    console.error("unhandled", error);
+    // Never the raw error: a failed query's message lists its bound parameters.
+    console.error("unhandled", errorForLog(error));
     return c.json({ error: { code: "INTERNAL_ERROR" satisfies ErrorCode, message: "Something went wrong" } }, 500);
   });
 

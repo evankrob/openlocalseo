@@ -74,7 +74,7 @@ function AlertSettingsCard() {
   );
 }
 
-type TestResult = { delivered: boolean; statusCode: number | null; error: string | null };
+type TestResult = { url: string; delivered: boolean; statusCode: number | null; error: string | null };
 
 function ScanWebhookCard() {
   const qc = useQueryClient();
@@ -93,6 +93,8 @@ function ScanWebhookCard() {
   const test = useMutation({ mutationFn: () => post<TestResult>("/webhook-settings/test"), onSuccess: refresh });
   if (!q.data) return null;
   const v = q.data;
+  // The test goes to the saved URL and secret, so it waits until edits are saved.
+  const dirty = enabled !== v.enabled || url !== (v.url ?? "") || secret !== "";
   return (
     <Card>
       <CardHeader title="Scan webhook" description="POST a signed scan.completed JSON event to your endpoint when a scan finishes (manual or scheduled). Failed scans never fire. See the README for the payload and how to verify the signature." />
@@ -115,8 +117,14 @@ function ScanWebhookCard() {
         )}
         <div className="flex flex-wrap items-center gap-2 md:col-span-2">
           <Button type="submit" disabled={save.isPending}>Save webhook</Button>
-          <Button type="button" variant="outline" disabled={test.isPending || !v.url || !v.secretMasked} onClick={() => test.mutate()}>Send test event</Button>
-          {test.data && <span className="text-sm">{test.data.delivered ? `Test delivered (HTTP ${test.data.statusCode})` : `Test failed: ${test.data.error}`}</span>}
+          <Button type="button" variant="outline" disabled={test.isPending || dirty || !v.url || !v.secretMasked} onClick={() => test.mutate()}>Send test event</Button>
+          {dirty && v.url ? (
+            <span className="text-sm text-muted-foreground">Save first: the test event goes to the saved URL.</span>
+          ) : test.data ? (
+            <span className="text-sm">{test.data.delivered ? `Test delivered to ${test.data.url} (HTTP ${test.data.statusCode})` : `Test to ${test.data.url} failed: ${test.data.error}`}</span>
+          ) : v.url ? (
+            <span className="text-sm text-muted-foreground">Sends sample data (not a real scan) to {v.url}.</span>
+          ) : null}
         </div>
         <div className="md:col-span-2"><ErrorNote error={save.error ?? test.error} /></div>
       </form>

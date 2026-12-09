@@ -601,5 +601,7 @@ export const webhookDeliveries = sqliteTable(
   (t) => [
     uniqueIndex("webhook_deliveries_scan_event_idx").on(t.scanId, t.event),
     index("webhook_deliveries_workspace_idx").on(t.workspaceId, t.createdAt),
+    // The daily sweep for pending events whose queue message was lost.
+    index("webhook_deliveries_pending_idx").on(t.status, t.updatedAt),
   ],
 );

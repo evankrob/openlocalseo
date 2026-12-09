@@ -11,7 +11,7 @@ export const WEBHOOK_MAX_ATTEMPTS = 5;
 export const WEBHOOK_RETRY_DELAYS_SECONDS = [30, 120, 600, 1800] as const;
 
 export type ScanCompletedPayload = {
-  /** Event id; the same on every retry. Also sent as X-OpenLocalSEO-Delivery. */
+  /** Event id; the same on every retry. Receivers dedupe on this (it is signed; the X-OpenLocalSEO-Delivery copy is not). */
   id: string;
   event: "scan.completed";
   /** When the event was created (ISO 8601, UTC). */

@@ -50,6 +50,13 @@
       "when": 1795446912200,
       "tag": "0006_heavy_colossus",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796848057254,
+      "tag": "0007_giant_sleeper",
+      "breakpoints": true
     }
   ]
 }

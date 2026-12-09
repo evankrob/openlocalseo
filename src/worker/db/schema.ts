@@ -558,3 +558,48 @@ export const rateLimits = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.key, t.windowStart] }), index("rate_limits_window_idx").on(t.windowStart)],
 );
+
+// ---- scan webhooks -------------------------------------------------------------------
+
+// Signed outbound webhook for finished scans (see webhooks.ts, notify/signed.ts).
+// Off by default; url + secret are both needed to enable it. The secret signs
+// every request (HMAC-SHA256), so it is stored as is, shown masked and never logged.
+export const webhookSettings = sqliteTable("webhook_settings", {
+  workspaceId: text("workspace_id")
+    .primaryKey()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
+  url: text("url"),
+  secret: text("secret"),
+  // Origin the settings were saved from; used to link the scan in the payload.
+  appOrigin: text("app_origin"),
+  updatedAt: text("updated_at"),
+});
+
+// One row per event: the frozen JSON body (so retries resend the same event id
+// and data) and the latest delivery outcome, shown in Settings. Unique on
+// (scan, event), so a scan announces each event at most once; test events
+// have no scan.
+export const webhookDeliveries = sqliteTable(
+  "webhook_deliveries",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    scanId: text("scan_id").references(() => scans.id, { onDelete: "cascade" }),
+    event: text("event", { enum: ["scan.completed"] }).notNull(),
+    test: integer("test", { mode: "boolean" }).notNull().default(false),
+    payload: text("payload").notNull(),
+    status: text("status", { enum: ["pending", "delivered", "failed"] }).notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    lastStatusCode: integer("last_status_code"),
+    lastError: text("last_error"),
+    createdAt: createdAt(),
+    updatedAt: text("updated_at"),
+  },
+  (t) => [
+    uniqueIndex("webhook_deliveries_scan_event_idx").on(t.scanId, t.event),
+    index("webhook_deliveries_workspace_idx").on(t.workspaceId, t.createdAt),
+  ],
+);

@@ -11,6 +11,7 @@ import { creditsForProviderUsd, roundUsd } from "@/shared/pricing";
 import { chargeOverage, refundCredits } from "../billing/credits";
 import { billedProviderFor, providerScope } from "../billing/spend";
 import { createAlertsSafely } from "../alerts";
+import { enqueueScanCompletedSafely, handleWebhookJob } from "../webhooks";
 import type { Db } from "../db";
 import { apiCalls, businesses, scanPoints, scanResults, scans, trackers } from "../db/schema";
 import type { DataForSeoProvider, LiveSearchInput, MapResult, ProviderScope } from "../dataforseo/types";
@@ -18,6 +19,7 @@ import { MAX_TASKS_PER_POST } from "../dataforseo/types";
 import { handleGbpJob } from "../gbp/process";
 import { chunk, newId, nowIso } from "../lib";
 import type { WebhookSender } from "../notify";
+import type { SignedWebhookSender } from "../notify/signed";
 import type { RateLimiter } from "../ratelimit";
 import { COLLECT_CHUNK, LIVE_CHUNK, type ScanJob } from "./jobs";
 import { businessKey, isTargetBusiness } from "./match";
@@ -40,6 +42,8 @@ export type ProcessDeps = ScanDeps & {
   geocode?: Geocoder;
   /** Alert webhook sender. Unset (tests, local dev) = no outbound notifications. */
   notify?: WebhookSender;
+  /** Signed scan webhook sender (scan.completed). Unset (tests, local scripts) = never sent. */
+  webhookSender?: SignedWebhookSender;
   /** Workers ExecutionContext.waitUntil, to let a notification outlive the job. */
   waitUntil?: (promise: Promise<unknown>) => void;
   /** Request throttling for the HTTP API and MCP. Unset (tests, queue consumer) = no limits. */
@@ -61,6 +65,8 @@ export async function handleScanJob(deps: ProcessDeps, job: ScanJob): Promise<vo
     case "gbp_snapshot":
     case "gbp_reviews_collect":
       return handleGbpJob(deps, job);
+    case "webhook_deliver":
+      return handleWebhookJob(deps, job);
   }
 }
 
@@ -399,7 +405,11 @@ async function finalizeIfDone(deps: ProcessDeps, scanId: string) {
   if (!winner) return;
   await settleCredits(deps, scan, winner.costUsd);
   // Inside the same once-only step as settlement; never fails the scan.
-  if (succeeded) await createAlertsSafely(deps, scanId, failedCount);
+  if (succeeded) {
+    await createAlertsSafely(deps, scanId, failedCount);
+    // Queues the signed scan.completed webhook (failed scans never fire); never fails the scan.
+    await enqueueScanCompletedSafely(deps, scanId);
+  }
 }
 
 /** Bills the real cost against the hold: refund the unused part, or charge the overage. */

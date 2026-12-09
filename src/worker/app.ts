@@ -4,6 +4,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { JWTVerifyGetKey } from "jose";
 import { ZodError, z, type ZodType } from "zod";
 import { alertSettingsSchema } from "@/shared/alerts";
+import { webhookSettingsSchema } from "@/shared/webhooks";
 import { ERROR_STATUS, AppError, type ErrorCode } from "@/shared/errors";
 import { GRID_MAX_SIZE, GRID_MIN_SIZE } from "@/shared/grid";
 import { gbpRefreshSchema, reviewsQuerySchema } from "@/shared/gbp";
@@ -30,6 +31,8 @@ import { handleMcpRequest } from "./mcp/server";
 import { listFailedJobs, retryScan } from "./ops";
 import { buildRules, createRateLimiter, enforceRateLimit, throttleApiKey, throttleScans } from "./ratelimit";
 import { createWebhookSender } from "./notify";
+import { createSignedWebhookSender } from "./notify/signed";
+import { getWebhookSettings, saveWebhookSettings, sendTestWebhook } from "./webhooks";
 import { createShare, getBranding, getPublicPointResults, getPublicReport, listShares, revokeShare, saveBranding } from "./reports";
 import { orderRoutes, type RouteDef } from "./routes";
 import type { ProcessDeps } from "./scans/process";
@@ -48,16 +51,19 @@ export type AppOptions = {
 
 /** Production wiring: D1, the Queue binding, R2 and the configured provider. */
 export function defaultResolveDeps(env: Env, ctx?: Pick<ExecutionContext, "waitUntil">): ProcessDeps {
+  const config = loadConfig(env);
   return {
     db: createDb(env.DB),
     queue: {
       send: async (job, options) => void (await env.SCAN_QUEUE.send(job, options)),
       sendBatch: async (jobs) => void (await env.SCAN_QUEUE.sendBatch(jobs.map((j) => ({ body: j.body, delaySeconds: j.delaySeconds })))),
     },
-    config: loadConfig(env),
+    config,
     provider: createDataForSeo(env),
     scopeProvider: createScopedDataForSeo(env),
     notify: createWebhookSender(),
+    // local_noauth is loopback-only: allow an http://localhost receiver there for testing.
+    webhookSender: createSignedWebhookSender({ allowLocal: config.authMode === "local_noauth" }),
     rateLimiter: createRateLimiter({ db: createDb(env.DB), env }),
     waitUntil: ctx ? (promise) => ctx.waitUntil(promise) : undefined,
     raw: {
@@ -553,6 +559,21 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
         const saved = await saveAlertSettings(db(c), ws(c), await body(c, alertSettingsSchema));
         return c.json({ ...saved, webhookConfigured: saved.webhookUrl !== null });
       },
+    },
+
+    // scan webhook (signed scan.completed); the URL and secret are admin-only
+    { method: "get", path: "/api/webhook-settings", access: "admin", handler: async (c) => c.json(await getWebhookSettings(db(c), ws(c))) },
+    {
+      method: "put",
+      path: "/api/webhook-settings",
+      access: "admin",
+      handler: async (c) => c.json(await saveWebhookSettings(c.get("deps"), ws(c), await body(c, webhookSettingsSchema), new URL(c.req.url).origin)),
+    },
+    {
+      method: "post",
+      path: "/api/webhook-settings/test",
+      access: "admin",
+      handler: async (c) => c.json(await sendTestWebhook(c.get("deps"), ws(c))),
     },
 
     // settings

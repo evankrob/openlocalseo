@@ -4,7 +4,8 @@ import { useOutletContext } from "react-router-dom";
 import { del, get, post, put } from "../lib/api";
 import { fmtDateTime, fmtUsd } from "../lib/format";
 import type { AlertSettings, FailedJobs, Me } from "../lib/types";
-import { Button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, Table, Td, Textarea, Th } from "../components/ui";
+import type { WebhookSettingsView } from "@/shared/webhooks";
+import { Badge, Button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, Table, Td, Textarea, Th } from "../components/ui";
 import { PageHeader } from "./shell";
 
 type Branding = { brandName: string | null; logoUrl: string | null; primaryColor: string | null; footerText: string | null; contactUrl: string | null; hideAttribution: boolean };
@@ -19,6 +20,7 @@ export function Settings() {
       {admin ? (
         <>
           <AlertSettingsCard />
+          <ScanWebhookCard />
           <FailedJobsCard />
           <BrandingCard />
           <KeysCard />
@@ -68,6 +70,72 @@ function AlertSettingsCard() {
         </Field>
         <div className="md:col-span-2 space-y-2"><ErrorNote error={save.error} /><Button type="submit" disabled={save.isPending}>{save.isSuccess ? "Saved" : "Save alert settings"}</Button></div>
       </form>
+    </Card>
+  );
+}
+
+type TestResult = { delivered: boolean; statusCode: number | null; error: string | null };
+
+function ScanWebhookCard() {
+  const qc = useQueryClient();
+  const q = useQuery({ queryKey: ["webhook-settings"], queryFn: () => get<WebhookSettingsView>("/webhook-settings") });
+  const [enabled, setEnabled] = useState(false);
+  const [url, setUrl] = useState("");
+  const [secret, setSecret] = useState("");
+  const [fresh, setFresh] = useState<string | null>(null);
+  useEffect(() => { if (q.data) { setEnabled(q.data.enabled); setUrl(q.data.url ?? ""); } }, [q.data]);
+  const refresh = () => qc.invalidateQueries({ queryKey: ["webhook-settings"] });
+  const save = useMutation({
+    mutationFn: (extra: { generateSecret?: boolean }) =>
+      put<WebhookSettingsView>("/webhook-settings", { enabled, url, ...(secret ? { secret } : {}), ...extra }),
+    onSuccess: (r) => { setSecret(""); setFresh(r.secret ?? null); refresh(); },
+  });
+  const test = useMutation({ mutationFn: () => post<TestResult>("/webhook-settings/test"), onSuccess: refresh });
+  if (!q.data) return null;
+  const v = q.data;
+  return (
+    <Card>
+      <CardHeader title="Scan webhook" description="POST a signed scan.completed JSON event to your endpoint when a scan finishes (manual or scheduled). Failed scans never fire. See the README for the payload and how to verify the signature." />
+      <form className="grid gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); save.mutate({}); }}>
+        <label className="flex items-center gap-2 text-sm md:col-span-2"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> Webhook on</label>
+        <Field className="md:col-span-2" label="Endpoint URL" hint="https on a public host. Leave empty to turn off.">
+          <Input type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/hooks/openlocalseo" />
+        </Field>
+        <Field className="md:col-span-2" label="Signing secret" hint={v.secretMasked ? `Current: ${v.secretMasked}. Paste a new one (16+ characters) to replace it, or generate one.` : "Paste a secret (16+ characters) or generate one."}>
+          <div className="flex gap-2">
+            <Input type="password" autoComplete="off" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder={v.secretMasked ?? "whsec_..."} />
+            <Button type="button" variant="outline" disabled={save.isPending} onClick={() => save.mutate({ generateSecret: true })}>Generate</Button>
+          </div>
+        </Field>
+        {fresh && (
+          <div className="rounded-lg border border-success/40 bg-success/10 p-3 text-sm md:col-span-2">
+            <div className="font-medium">Copy this secret now; it is not shown again.</div>
+            <Input readOnly className="mt-2 font-mono text-xs" value={fresh} onFocus={(e) => e.currentTarget.select()} />
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2 md:col-span-2">
+          <Button type="submit" disabled={save.isPending}>Save webhook</Button>
+          <Button type="button" variant="outline" disabled={test.isPending || !v.url || !v.secretMasked} onClick={() => test.mutate()}>Send test event</Button>
+          {test.data && <span className="text-sm">{test.data.delivered ? `Test delivered (HTTP ${test.data.statusCode})` : `Test failed: ${test.data.error}`}</span>}
+        </div>
+        <div className="md:col-span-2"><ErrorNote error={save.error ?? test.error} /></div>
+      </form>
+      {v.deliveries.length > 0 && (
+        <Table>
+          <thead><tr><Th>Event</Th><Th>Status</Th><Th>Attempts</Th><Th>Last answer</Th><Th>When</Th></tr></thead>
+          <tbody>
+            {v.deliveries.map((d) => (
+              <tr key={d.id}>
+                <Td className="text-xs"><span className="font-mono">{d.event}</span>{d.test && <span className="ml-1 text-muted-foreground">(test)</span>}<div className="font-mono text-muted-foreground">{d.id}</div></Td>
+                <Td><Badge tone={d.status === "delivered" ? "success" : d.status === "failed" ? "danger" : "neutral"}>{d.status}</Badge></Td>
+                <Td className="tabular-nums">{d.attempts}</Td>
+                <Td className="max-w-xs text-xs">{d.lastStatusCode ? `HTTP ${d.lastStatusCode}` : ""}{d.lastError ? ` ${d.lastError}` : ""}</Td>
+                <Td className="whitespace-nowrap text-xs">{fmtDateTime(d.updatedAt ?? d.createdAt)}</Td>
+              </tr>
+            ))}
+          </tbody>
+        </Table>
+      )}
     </Card>
   );
 }

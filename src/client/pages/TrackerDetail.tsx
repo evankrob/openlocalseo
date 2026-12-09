@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useOutletContext, useParams } from "react-router-dom";
+import { Link, useNavigate, useOutletContext, useParams, useSearchParams } from "react-router-dom";
 import { EMPTY_OVERRIDES, NO_EXCLUSION, SERVICE_AREA_BUFFER_M, setCellOverride, type Exclusion, type SkipOverrides } from "@/shared/skip/plan";
 import { SHORE_TOLERANCE_M } from "@/shared/skip/water";
 import { del, get, patch, post } from "../lib/api";
@@ -16,6 +16,8 @@ import { statusTone } from "./Dashboard";
 import { PageHeader } from "./shell";
 
 const ACTIVE = ["queued", "posting", "polling"];
+const TABS = ["latest", "history", "compare", "points", "share", "settings"] as const;
+type Tab = (typeof TABS)[number];
 
 export function toViewData(d: ScanDetail): ScanViewData {
   return {
@@ -73,7 +75,9 @@ export function TrackerDetail() {
   const me = useOutletContext<Me>();
   const qc = useQueryClient();
   const nav = useNavigate();
-  const [tab, setTab] = useState<"latest" | "history" | "compare" | "points" | "share" | "settings">("latest");
+  // `?tab=share` etc. opens a tab directly (the Rank grids row menu links here).
+  const [params] = useSearchParams();
+  const [tab, setTab] = useState<Tab>(() => TABS.find((t) => t === params.get("tab")) ?? "latest");
 
   const tracker = useQuery({ queryKey: ["tracker", id], queryFn: () => get<TrackerSummary>(`/trackers/${id}`) });
   const scans = useQuery({

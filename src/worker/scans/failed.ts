@@ -23,7 +23,7 @@ const ACTIVE = ["queued", "posting", "polling"] as const;
 /** Fails the scan or snapshot a job belongs to. Resolves to true when this call did the failing. */
 export async function failJob(deps: ProcessDeps, job: ScanJob, reason: string): Promise<boolean> {
   // A webhook delivery only marks its own row; the scan already completed.
-  if (job.type === "webhook_deliver") return failWebhookDelivery(deps.db, job.deliveryId, reason, deps.now?.());
+  if (job.type === "webhook_deliver") return failWebhookDelivery(deps.db, job, reason, deps.now?.());
   if (job.type === "gbp_snapshot" || job.type === "gbp_reviews_collect") {
     const failed = await failSnapshot(deps, job.snapshotId, reason);
     if (failed) await createJobFailedAlertSafely(deps, { type: "gbp", snapshotId: job.snapshotId }, reason);

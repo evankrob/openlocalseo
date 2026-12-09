@@ -5,7 +5,7 @@
 //   X-OpenLocalSEO-Timestamp: <unix seconds>
 //   X-OpenLocalSEO-Signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<raw body>")>
 // The timestamp is fresh on every attempt, the body (and its event id) is not.
-import { WEBHOOK_TIMEOUT_MS, webhookUrlProblem } from "./index";
+import { WEBHOOK_TIMEOUT_MS, normalizeHost, webhookUrlProblem } from "./index";
 
 export const SIGNATURE_HEADER = "X-OpenLocalSEO-Signature";
 export const TIMESTAMP_HEADER = "X-OpenLocalSEO-Timestamp";
@@ -26,6 +26,11 @@ export type SignedSendResult = { status: number };
 
 /** Sends one signed request. Throws on a bad URL, timeout, network error or non-2xx answer. */
 export type SignedWebhookSender = (url: string, secret: string, delivery: SignedDelivery) => Promise<SignedSendResult>;
+
+/** The URL failed the destination rules; its message is one of our fixed strings. */
+export class WebhookUrlError extends Error {
+  override name = "WebhookUrlError";
+}
 
 /** Error carrying the HTTP status when the receiver answered, for the delivery log. */
 export class WebhookHttpError extends Error {
@@ -51,7 +56,7 @@ function isLoopbackUrl(value: string): boolean {
     const url = new URL(value);
     if (url.protocol !== "https:" && url.protocol !== "http:") return false;
     if (url.username || url.password) return false;
-    return LOOPBACK_HOST.test(url.hostname.replace(/^\[|\]$/g, ""));
+    return LOOPBACK_HOST.test(normalizeHost(url.hostname));
   } catch {
     return false;
   }
@@ -77,7 +82,7 @@ export function createSignedWebhookSender(options: {
   const fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
   return async (url, secret, delivery) => {
     const problem = signedWebhookUrlProblem(url, options.allowLocal ?? false);
-    if (problem) throw new Error(problem);
+    if (problem) throw new WebhookUrlError(problem);
     const timestamp = Math.floor((options.now?.() ?? new Date()).getTime() / 1000);
     const signature = await signWebhook(secret, timestamp, delivery.body);
     const res = await fetchImpl(url, {

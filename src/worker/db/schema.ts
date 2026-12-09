@@ -573,6 +573,9 @@ export const webhookSettings = sqliteTable("webhook_settings", {
   secret: text("secret"),
   // Origin the settings were saved from; used to link the scan in the payload.
   appOrigin: text("app_origin"),
+  // When the hook was last switched on. The recovery sweep only backfills events
+  // for scans completed after this, so enabling never replays older scans.
+  enabledAt: text("enabled_at"),
   updatedAt: text("updated_at"),
 });
 

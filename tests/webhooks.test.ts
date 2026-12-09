@@ -19,6 +19,7 @@ import {
   WebhookHttpError,
   createSignedWebhookSender,
   signWebhook,
+  signedWebhookUrlProblem,
   type SignedDelivery,
 } from "@/worker/notify/signed";
 import { handleQueueBatch, type QueueMessage } from "@/worker/queue";
@@ -26,8 +27,10 @@ import { DLQ_QUEUE } from "@/worker/scans/failed";
 import type { ScanJob } from "@/worker/scans/jobs";
 import { handleScanJob } from "@/worker/scans/process";
 import { createScan } from "@/worker/scans/service";
-import { errorForLog } from "@/worker/lib";
-import { STALE_PENDING_SECONDS, enqueueScanCompletedSafely, redispatchStaleWebhooks, saveWebhookSettings } from "@/worker/webhooks";
+import { errorCodeForLog, errorForLog } from "@/worker/lib";
+import { webhookUrlProblem } from "@/worker/notify";
+import { STALE_PENDING_SECONDS, describeSendError, enqueueScanCompletedSafely, handleWebhookJob, redispatchStaleWebhooks, saveWebhookSettings } from "@/worker/webhooks";
+import type { Db } from "@/worker/db";
 import { createHarness, getScan, seedTracker, seedWorkspace, type Harness } from "./helpers/harness";
 import { business, client } from "./helpers/http";
 
@@ -158,6 +161,32 @@ describe("signature", () => {
       expect(at0(bad), JSON.stringify(bad)).toBeNull();
     }
     for (const badTs of ["", "abc", "1e9", "-1", `${ts}.0`, ` ${ts}`]) expect(at0(`v1=${good}`, badTs), badTs).toBeNull();
+  });
+
+  it("the README verifier returns null (does not throw) for a fresh, correctly signed body that is not JSON", async () => {
+    const ts = 1796848400;
+    for (const raw of ["{not json", "", "evt_1"]) {
+      const headers = { [TIMESTAMP_HEADER]: String(ts), [SIGNATURE_HEADER]: `v1=${await signWebhook(SECRET, ts, raw)}` };
+      expect(() => verify(SECRET, headers, raw, ts), raw).not.toThrow();
+      expect(verify(SECRET, headers, raw, ts), raw).toBeNull();
+    }
+  });
+
+  it("URL checks normalise the hostname: trailing-dot and upper-case forms of blocked names are refused too", () => {
+    for (const blocked of ["https://localhost/x", "https://printer.local/x", "https://db.internal/x", "https://nas.lan/x", "https://app.localhost/x", "https://127.0.0.1/x"]) {
+      const host = new URL(blocked).hostname;
+      for (const variant of [blocked, blocked.replace(host, `${host}.`), blocked.replace(host, `${host.toUpperCase()}.`), blocked.replace(host, `${host}..`)]) {
+        expect(webhookUrlProblem(variant), variant).toMatch(/public hostname|not a valid URL/);
+        expect(signedWebhookUrlProblem(variant, false), variant).not.toBeNull();
+      }
+    }
+    expect(webhookUrlProblem("https://.")).not.toBeNull();
+    // public names keep working with or without the root dot
+    expect(webhookUrlProblem("https://hooks.example.com/x")).toBeNull();
+    expect(webhookUrlProblem("https://hooks.example.com./x")).toBeNull();
+    // in local_noauth the loopback exception sees the same normalised name; remote http is still refused
+    expect(signedWebhookUrlProblem("http://localhost./hook", true)).toBeNull();
+    expect(signedWebhookUrlProblem("http://example.com./hook", true)).not.toBeNull();
   });
 
   it("throws on a non-2xx answer (or redirect), and refuses non-https / internal URLs outside local_noauth", async () => {
@@ -339,7 +368,7 @@ describe("scan.completed firing", () => {
     expect(sent).toHaveLength(WEBHOOK_MAX_ATTEMPTS);
     const [row] = await deliveries();
     expect(row).toMatchObject({ status: "failed", attempts: WEBHOOK_MAX_ATTEMPTS, lastStatusCode: null });
-    expect(row?.lastError).toContain("ECONNREFUSED");
+    expect(row?.lastError).toBe("Request failed (Error)"); // never the runtime's free-form message
     expect(row?.lastError).not.toContain(URL_OK);
     expect(row?.lastError).not.toContain(SECRET);
     const logged = JSON.stringify(logs);
@@ -382,11 +411,11 @@ describe("recovery of lost queue messages", () => {
     await enqueueScanCompletedSafely(h.deps, scanId);
     expect(h.queue.messages).toEqual([]);
     // ... and the sweep leaves fresh rows alone
-    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ requeued: 0, failed: 0 });
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ backfilled: 0, requeued: 0, failed: 0 });
 
     h.clock.now += (STALE_PENDING_SECONDS + 1) * 1000;
-    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ requeued: 1, failed: 0 });
-    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ requeued: 0, failed: 0 }); // claimed: not queued twice
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ backfilled: 0, requeued: 1, failed: 0 });
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ backfilled: 0, requeued: 0, failed: 0 }); // claimed: not queued twice
     await h.queue.drain(h.deps);
     expect(sent).toHaveLength(1);
     expect(await deliveries()).toMatchObject([{ scanId, status: "delivered", attempts: 1 }]);
@@ -401,7 +430,7 @@ describe("recovery of lost queue messages", () => {
       { id: "evt_spent", workspaceId: ws, scanId: null, event: "scan.completed", payload: "{}", status: "pending", attempts: WEBHOOK_MAX_ATTEMPTS, updatedAt: old },
       { id: "evt_test", workspaceId: ws, scanId: null, event: "scan.completed", test: true, payload: "{}", status: "pending", attempts: 0, updatedAt: old },
     ]);
-    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ requeued: 1, failed: 1 });
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ backfilled: 0, requeued: 1, failed: 1 });
     expect(h.queue.messages.map((m) => m.job)).toEqual([{ type: "webhook_deliver", deliveryId: expect.stringMatching(/^evt_/), attempt: 3 }]);
     await h.queue.drain(h.deps);
     const rows = await deliveries();
@@ -409,6 +438,158 @@ describe("recovery of lost queue messages", () => {
     expect(rows.find((r) => r.id === "evt_spent")).toMatchObject({ status: "failed" });
     expect(rows.find((r) => r.id === "evt_test")).toMatchObject({ status: "pending" });
   });
+});
+
+describe("attempt ownership and the dead-letter queue", () => {
+  beforeEach(() => setup());
+
+  async function pendingRow(id: string, attempts: number, scanId: string | null = null, updatedAt = new Date(h.clock.now).toISOString()) {
+    await h.db.insert(webhookDeliveries).values({ id, workspaceId: ws, scanId, event: "scan.completed", payload: JSON.stringify({ id }), status: "pending", attempts, updatedAt });
+  }
+  const row = async (id: string) => must((await deliveries()).find((r) => r.id === id), id);
+
+  it("a superseded dead-letter message (older attempt) is a no-op; the valid retry still sends", async () => {
+    await enable();
+    await pendingRow("evt_retry", 1); // attempt 1 failed and recorded; attempt 2 is queued
+    const old: ScanJob = { type: "webhook_deliver", deliveryId: "evt_retry", attempt: 1 };
+    await handleQueueBatch(h.deps, { queue: DLQ_QUEUE, messages: [{ body: old, attempts: 6, ack() {}, retry() {} }] });
+    expect(await row("evt_retry")).toMatchObject({ status: "pending", attempts: 1 });
+
+    await handleScanJob(h.deps, { type: "webhook_deliver", deliveryId: "evt_retry", attempt: 2 });
+    expect(sent).toHaveLength(1);
+    expect(await row("evt_retry")).toMatchObject({ status: "delivered", attempts: 2 });
+
+    // the dead letter of the attempt the row is actually waiting for does fail it
+    await pendingRow("evt_dead", 1);
+    const current: ScanJob = { type: "webhook_deliver", deliveryId: "evt_dead", attempt: 2 };
+    await handleQueueBatch(h.deps, { queue: DLQ_QUEUE, messages: [{ body: current, attempts: 6, ack() {}, retry() {} }] });
+    expect(await row("evt_dead")).toMatchObject({ status: "failed", attempts: 1 });
+  });
+
+  it("two copies of the same attempt running at once send exactly once (atomic claim)", async () => {
+    await enable();
+    await pendingRow("evt_race", 0);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    h.deps.webhookSender = async (url, secret, delivery) => {
+      sent.push({ url, secret, delivery });
+      await gate;
+      return { status: 200 };
+    };
+    const job: ScanJob = { type: "webhook_deliver", deliveryId: "evt_race", attempt: 1 };
+    const both = Promise.all([handleWebhookJob(h.deps, job), handleWebhookJob(h.deps, job)]);
+    await new Promise((r) => setTimeout(r, 20));
+    release();
+    await both;
+    expect(sent).toHaveLength(1);
+    expect(await row("evt_race")).toMatchObject({ status: "delivered", attempts: 1 });
+  });
+
+  it("a delayed original and its sweep replacement do not both send", async () => {
+    await enable();
+    // attempt 1 failed long ago; its retry message is late, so the sweep re-queues attempt 2 as well
+    await pendingRow("evt_late", 1, null, new Date(h.clock.now - 2 * STALE_PENDING_SECONDS * 1000).toISOString());
+    expect(await redispatchStaleWebhooks(h.deps)).toMatchObject({ requeued: 1 });
+    const replacement = must(h.queue.messages[0], "sweep job").job;
+    const original: ScanJob = { type: "webhook_deliver", deliveryId: "evt_late", attempt: 2 };
+    expect(replacement).toEqual(original);
+    await Promise.all([handleScanJob(h.deps, original), handleScanJob(h.deps, replacement)]);
+    expect(sent).toHaveLength(1);
+    expect(await row("evt_late")).toMatchObject({ status: "delivered", attempts: 2 });
+  });
+
+  it("an owner that dies after claiming does not lose the event: the sweep queues the next attempt", async () => {
+    await enable();
+    await pendingRow("evt_owner", 0);
+    // the owner claims attempt 1, then its isolate is killed mid-send
+    h.deps.webhookSender = async () => {
+      throw new Error("worker killed");
+    };
+    const killing = { ...h.deps, db: failAfterClaim(h.db) };
+    await expect(handleWebhookJob(killing, { type: "webhook_deliver", deliveryId: "evt_owner", attempt: 1 })).rejects.toThrow("killed");
+    expect(await row("evt_owner")).toMatchObject({ status: "pending", attempts: 1 });
+    // its redelivery cannot send again
+    h.deps.webhookSender = async (url, secret, delivery) => {
+      sent.push({ url, secret, delivery });
+      return { status: 200 };
+    };
+    await handleWebhookJob(h.deps, { type: "webhook_deliver", deliveryId: "evt_owner", attempt: 1 });
+    expect(sent).toEqual([]);
+    h.clock.now += (STALE_PENDING_SECONDS + 1) * 1000;
+    expect(await redispatchStaleWebhooks(h.deps)).toMatchObject({ requeued: 1 });
+    await h.queue.drain(h.deps);
+    expect(sent).toHaveLength(1);
+    expect(await row("evt_owner")).toMatchObject({ status: "delivered", attempts: 2 });
+  });
+});
+
+/** A db whose second webhook_deliveries update (the one after the claim) throws, like a killed isolate. */
+function failAfterClaim(db: Db): Db {
+  let updates = 0;
+  return new Proxy(db, {
+    get(target, prop, receiver) {
+      if (prop === "update") {
+        return (table: unknown) => {
+          if (table === webhookDeliveries && ++updates > 1) throw new Error("worker killed");
+          return target.update(table as typeof webhookDeliveries);
+        };
+      }
+      return Reflect.get(target, prop, receiver) as unknown;
+    },
+  });
+}
+
+describe("missing event rows (the Worker stopped between completion and the insert)", () => {
+  beforeEach(() => setup());
+
+  it("the sweep creates the event for a completed scan that has none, once", async () => {
+    await enable();
+    await h.db.run(sql`CREATE TRIGGER lose_event BEFORE INSERT ON webhook_deliveries BEGIN SELECT RAISE(ABORT, 'worker stopped'); END`);
+    let scanId = "";
+    await captureLogs(async () => {
+      scanId = await runScan();
+    });
+    await h.db.run(sql`DROP TRIGGER lose_event`);
+    expect((await getScan(h.db, scanId)).status).toBe("completed");
+    expect(await deliveries()).toEqual([]);
+    // a redelivered scan job cannot help: the scan is already terminal, so finalize exits early
+    await handleScanJob(h.deps, { type: "collect", scanId, pointIds: [] });
+    await handleScanJob(h.deps, { type: "post", scanId });
+    expect(await deliveries()).toEqual([]);
+
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ backfilled: 1, requeued: 0, failed: 0 });
+    expect(await redispatchStaleWebhooks(h.deps)).toEqual({ backfilled: 0, requeued: 0, failed: 0 });
+    await h.queue.drain(h.deps);
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(at(sent, 0).delivery.body)).toMatchObject({ event: "scan.completed", test: false, data: { scan: { id: scanId } } });
+    expect(await deliveries()).toMatchObject([{ scanId, status: "delivered", attempts: 1 }]);
+  });
+
+  it("never backfills scans completed before the hook was switched on, while it is off, or outside the lookback", async () => {
+    await runScan(); // before any settings
+    await saveWebhookSettings(h.deps, ws, { url: URL_OK, secret: SECRET }, ORIGIN); // saved, off
+    await runScan();
+    expect(await redispatchStaleWebhooks(h.deps)).toMatchObject({ backfilled: 0 });
+    h.clock.now += 1000;
+    await enable();
+    expect(await redispatchStaleWebhooks(h.deps)).toMatchObject({ backfilled: 0 });
+    // off and on again: scans completed while it was off are not replayed either
+    await saveWebhookSettings(h.deps, ws, { enabled: false }, ORIGIN);
+    h.deps.webhookSender = undefined;
+    await runScan();
+    await setSenderAndEnable();
+    expect(await redispatchStaleWebhooks(h.deps)).toMatchObject({ backfilled: 0 });
+    expect(sent).toEqual([]);
+  });
+
+  async function setSenderAndEnable() {
+    h.deps.webhookSender = async (url, secret, delivery) => {
+      sent.push({ url, secret, delivery });
+      return { status: 200 };
+    };
+    h.clock.now += 1000;
+    await enable();
+  }
 });
 
 describe("no secrets in logs on failed writes", () => {
@@ -421,6 +602,45 @@ describe("no secrets in logs on failed writes", () => {
     expect(safe).not.toContain(URL_OK);
   });
 
+  it("errorForLog / errorCodeForLog never copy a cause's free-form message; errorCodeForLog copies no message at all", () => {
+    const cause = Object.assign(new Error(`constraint failed near '${SECRET}' for ${URL_OK}`), { code: "SQLITE_CONSTRAINT_FOREIGNKEY" });
+    const error = new Error(`write failed: ${SECRET}`, { cause });
+    const general = JSON.stringify(errorForLog(new Error("Failed query: insert ...", { cause })));
+    expect(general).not.toContain(SECRET);
+    expect(general).not.toContain(URL_OK);
+    expect(general).toContain("SQLITE_CONSTRAINT_FOREIGNKEY");
+    expect(errorCodeForLog(error)).toEqual({ name: "Error", code: "SQLITE_CONSTRAINT_FOREIGNKEY" });
+    expect(errorCodeForLog(Object.assign(new Error("x"), { name: `Bad ${SECRET}`, code: `${URL_OK}` }))).toEqual({ name: "Error" });
+  });
+
+  it("a settings write failing with an unlabelled driver message that quotes the secret logs only class/code", async () => {
+    await setup();
+    const leaky = Object.assign(new Error(`SQLITE_CONSTRAINT: value ${SECRET} rejected for ${URL_OK}`), { code: "SQLITE_CONSTRAINT" });
+    const db = new Proxy(h.db, {
+      get(target, prop, receiver) {
+        if (prop === "insert") return () => { throw new Error(`insert failed: ${SECRET} ${URL_OK}`, { cause: leaky }); };
+        return Reflect.get(target, prop, receiver) as unknown;
+      },
+    });
+    let thrown: unknown;
+    const logged = await captureLogs(async () => {
+      thrown = await saveWebhookSettings({ ...h.deps, db }, ws, { enabled: true, url: URL_OK, secret: SECRET }, ORIGIN).catch((e: unknown) => e);
+    });
+    expect(thrown).toMatchObject({ code: "INTERNAL_ERROR", message: "Could not save the webhook settings" });
+    expect(logged).toContain("webhook.settings-save-failed");
+    expect(logged).toContain("SQLITE_CONSTRAINT");
+    expect(logged).not.toContain(SECRET);
+    expect(logged).not.toContain(URL_OK);
+  });
+
+  it("send errors become fixed delivery-log texts", () => {
+    expect(describeSendError(new WebhookHttpError(503))).toEqual({ status: 503, error: "Webhook answered HTTP 503" });
+    expect(describeSendError(Object.assign(new Error(`timeout ${URL_OK}`), { name: "TimeoutError" }))).toEqual({ status: null, error: "Timed out after 5s" });
+    expect(describeSendError(new TypeError(`fetch failed for ${URL_OK}/?k=${SECRET}`))).toEqual({ status: null, error: "Network error: could not reach the webhook URL" });
+    expect(describeSendError(new Error(`odd ${URL_OK}`))).toEqual({ status: null, error: "Request failed (Error)" });
+    expect(describeSendError(`string ${SECRET}`)).toEqual({ status: null, error: "Request failed (unknown)" });
+  });
+
   it("a failed settings write (foreign key) answers a generic error and logs neither the URL nor the secret", async () => {
     await setup();
     let thrown: unknown;
@@ -430,7 +650,7 @@ describe("no secrets in logs on failed writes", () => {
     expect(thrown).toBeInstanceOf(AppError);
     expect(thrown).toMatchObject({ code: "INTERNAL_ERROR", message: "Could not save the webhook settings" });
     expect(logged).toContain("webhook.settings-save-failed");
-    expect(logged).toContain("params: [redacted]");
+    expect(logged).not.toContain("Failed query");
     expect(logged).not.toContain(URL_OK);
     expect(logged).not.toContain(SECRET);
   });
@@ -439,7 +659,8 @@ describe("no secrets in logs on failed writes", () => {
     h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const { call } = client(h);
     await call("GET", "/api/me"); // creates the local workspace
-    await h.db.run(sql`CREATE TRIGGER fail_webhook_settings BEFORE INSERT ON webhook_settings BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+    // the driver's message carries the same values as the URL and secret fields (no "params:" label)
+    await h.db.run(sql.raw(`CREATE TRIGGER fail_webhook_settings BEFORE INSERT ON webhook_settings BEGIN SELECT RAISE(ABORT, 'rejected ${URL_OK} ${SECRET}'); END`));
     let res: Awaited<ReturnType<typeof call>> | undefined;
     const logged = await captureLogs(async () => {
       res = await call("PUT", "/api/webhook-settings", { enabled: true, url: URL_OK, secret: SECRET });

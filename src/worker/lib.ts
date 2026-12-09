@@ -12,15 +12,27 @@ export function randomToken(bytes = 32): string {
   return btoa(String.fromCharCode(...buf)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+/** A short identifier-like token (error name or driver code), or undefined for anything free-form. */
+const token = (value: unknown): string | undefined => (typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(value) ? value : undefined);
+
+/** Only the error's class and driver code: no message at all, so no bound value can ride along. */
+export function errorCodeForLog(error: unknown): { name: string; code?: string } {
+  if (!(error instanceof Error)) return { name: "unknown" };
+  const code = token((error as { code?: unknown }).code) ?? token((error.cause as { code?: unknown } | undefined)?.code);
+  return { name: token(error.name) ?? "Error", ...(code ? { code } : {}) };
+}
+
 /**
- * An error reduced to what is safe to log. Query errors (drizzle's "Failed
- * query: ... params: ...") carry the bound values, which can be secrets such as
- * a webhook URL or signing secret, so the params and anything after are cut.
+ * An error reduced to what is safe to log in general. Query errors (drizzle's
+ * "Failed query: ... params: ...") carry the bound values, so the params and
+ * anything after are cut, and the driver's cause is reduced to its name/code
+ * (its free-form message can quote values). Code that handles secrets logs
+ * `errorCodeForLog` instead.
  */
-export function errorForLog(error: unknown): { name: string; message: string; cause?: { name: string; message: string } } {
+export function errorForLog(error: unknown): { name: string; message: string; cause?: { name: string; code?: string } } {
   const strip = (message: string) => message.replace(/\bparams:[\s\S]*$/i, "params: [redacted]").slice(0, 500);
   if (!(error instanceof Error)) return { name: "unknown", message: "non-Error thrown" };
-  const cause = error.cause instanceof Error ? { name: error.cause.name, message: strip(error.cause.message) } : undefined;
+  const cause = error.cause instanceof Error ? errorCodeForLog(error.cause) : undefined;
   return { name: error.name, message: strip(error.message), ...(cause ? { cause } : {}) };
 }
 

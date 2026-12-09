@@ -1,7 +1,7 @@
 import { Menu } from "@base-ui/react/menu";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, ArrowUpDown, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, Layers, MoreHorizontal, Plus, Search } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useOutletContext, useSearchParams } from "react-router-dom";
 import { rankTier } from "@/shared/rank";
 import { NOT_FOUND_RANK } from "@/shared/metrics";
@@ -9,7 +9,7 @@ import { del, get, post } from "../lib/api";
 import { cn } from "../lib/cn";
 import { chargeLabel, fmtDate, fmtDateTime } from "../lib/format";
 import {
-  DATE_RANGES, STATUS_FILTERS, gridSizeLabel, isScanning, listGrids, mapsUrl, paramsFromState, stateFromParams, toggleSort,
+  DATE_RANGES, STATUS_FILTERS, gridSizeLabel, isScanning, listGrids, mapsUrl, paramsFromState, rescanConfirmText, searchSync, stateFromParams, toggleSort,
   type GridListState, type GridTab, type SortKey,
 } from "../lib/rankGrids";
 import type { Me, ScanQuote, SkipPreview, TrackerSummary } from "../lib/types";
@@ -54,8 +54,23 @@ export function Dashboard() {
 
   const [params, setParams] = useSearchParams();
   // The search box keeps its own state: router updates run as transitions, so binding the
-  // input straight to the URL drops keystrokes when typing fast. The URL mirrors it.
-  const [search, setSearch] = useState(() => params.get("q") ?? "");
+  // input straight to the URL drops keystrokes when typing fast. The URL mirrors it, and a
+  // navigation that changes `?q=` (e.g. clicking Dashboard in the nav) resets the box (searchSync).
+  const urlQ = params.get("q") ?? "";
+  const [search, setSearch] = useState(urlQ);
+  const typed = useRef(urlQ);
+  const pending = useRef<string[]>([]);
+  useEffect(() => {
+    const sync = searchSync(urlQ, typed.current, pending.current);
+    pending.current = sync.pending;
+    if (sync.action === "adopt") { typed.current = urlQ; setSearch(urlQ); }
+  }, [urlQ]);
+  const onSearch = (value: string) => {
+    typed.current = value;
+    pending.current.push(value);
+    setSearch(value);
+    update({ search: value });
+  };
   const state = useMemo(() => ({ ...stateFromParams(params), search }), [params, search]);
   const update = (next: Partial<GridListState>, resetPage = true) =>
     setParams(paramsFromState({ ...state, ...(resetPage ? { page: 1 } : {}), ...next }), { replace: true });
@@ -86,9 +101,8 @@ export function Dashboard() {
       const quotes = await Promise.all(idle.map((t) => quoteFor(t.id)));
       const total = quotes.reduce((a, x) => ({ chargedUsd: a.chargedUsd + x.chargedUsd, credits: a.credits + x.credits }), { chargedUsd: 0, credits: 0 });
       const what = idle.length === 1 ? `"${idle[0]?.business.name} · ${idle[0]?.keyword}"` : `${idle.length} grids`;
-      const skipped = rows.length - idle.length;
-      const mock = me.config.dataMode === "mock" ? " Mock data: nothing is charged." : "";
-      if (!confirm(`Run a new scan for ${what}? Estimated ${chargeLabel(total, me.config.billingMode)}.${mock}${skipped ? ` ${skipped} already scanning will be left alone.` : ""}`)) return null;
+      const text = rescanConfirmText({ what, estimate: chargeLabel(total, me.config.billingMode), billingMode: me.config.billingMode, dataMode: me.config.dataMode, alreadyScanning: rows.length - idle.length });
+      if (!confirm(text)) return null;
       return eachTracker(idle, (t) => post(`/trackers/${t.id}/scans`, { maxCostUsd: quotes[idle.indexOf(t)]?.chargedUsd }));
     },
     onSuccess: (out) => { if (out) done("Started scans for", "could not start", out); },
@@ -104,6 +118,17 @@ export function Dashboard() {
   const busy = rescan.isPending || remove.isPending;
 
   const empty = q.data?.length === 0;
+
+  // Tabs: arrow keys / Home / End move between them and select (roving tabindex).
+  const onTabKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const i = TABS.findIndex(([key]) => key === state.tab);
+    const next = e.key === "ArrowRight" ? (i + 1) % TABS.length : e.key === "ArrowLeft" ? (i - 1 + TABS.length) % TABS.length : e.key === "Home" ? 0 : e.key === "End" ? TABS.length - 1 : -1;
+    const key = TABS[next]?.[0];
+    if (!key) return;
+    e.preventDefault();
+    update({ tab: key });
+    document.getElementById(`grids-tab-${key}`)?.focus();
+  };
 
   return (
     <>
@@ -144,12 +169,15 @@ export function Dashboard() {
       {q.data && !empty && (
         <Card>
           <div className="flex flex-wrap items-end justify-between gap-3 border-b border-border px-4 pt-2">
-            <div className="flex gap-1" role="tablist" aria-label="Grid type">
+            <div className="flex gap-1" role="tablist" aria-label="Grid type" onKeyDown={onTabKey}>
               {TABS.map(([key, label]) => (
                 <button
                   key={key}
+                  id={`grids-tab-${key}`}
                   role="tab"
                   aria-selected={state.tab === key}
+                  aria-controls="grids-panel"
+                  tabIndex={state.tab === key ? 0 : -1}
                   onClick={() => update({ tab: key })}
                   className={cn("-mb-px whitespace-nowrap border-b-2 px-3 py-2 text-sm", state.tab === key ? "border-primary font-medium" : "border-transparent text-muted-foreground hover:text-foreground")}
                 >
@@ -166,6 +194,7 @@ export function Dashboard() {
             </label>
           </div>
 
+          <div id="grids-panel" role="tabpanel" aria-labelledby={`grids-tab-${state.tab}`}>
           <div className="flex flex-wrap items-center gap-2 px-4 py-3">
             <Menu.Root>
               <Menu.Trigger className={button({ variant: "outline", size: "sm" })} disabled={busy}>
@@ -185,7 +214,7 @@ export function Dashboard() {
                 placeholder="Search business or keyword"
                 aria-label="Search business or keyword"
                 value={state.search}
-                onChange={(e) => { setSearch(e.target.value); update({ search: e.target.value }); }}
+                onChange={(e) => onSearch(e.target.value)}
               />
             </div>
             <Select className="h-8 w-auto" aria-label="Filter by status" value={state.status} onChange={(e) => update({ status: e.target.value as GridListState["status"] })}>
@@ -235,6 +264,7 @@ export function Dashboard() {
                 {state.tab === "scheduled" && list.counts.one_time > 0 && <button type="button" className="text-primary underline" onClick={() => update({ tab: "one_time" })}>{list.counts.one_time} one time</button>}
               </EmptyState>
             )}
+          </div>
           </div>
         </Card>
       )}
@@ -296,7 +326,10 @@ function Row({ t, admin, picked, onPick, busy, onRescan, onDelete }: { t: Tracke
           </Menu.Trigger>
           <MenuContent>
             <Menu.LinkItem className={menuItem} render={<Link to={`/trackers/${t.id}`} />}>Open grid</Menu.LinkItem>
-            {done && <Menu.LinkItem className={menuItem} render={<Link to={`/scans/${done.id}`} />}>Open latest scan</Menu.LinkItem>}
+            {/* "Last scan" is the latest attempt (the Last scan column); a failed or running attempt
+                also offers the last completed one, if there is an older one. */}
+            {latest && <Menu.LinkItem className={menuItem} render={<Link to={`/scans/${latest.id}`} />}>Open last scan</Menu.LinkItem>}
+            {done && done.id !== latest?.id && <Menu.LinkItem className={menuItem} render={<Link to={`/scans/${done.id}`} />}>Open last completed scan</Menu.LinkItem>}
             <Menu.Item className={menuItem} disabled={scanning || busy} onClick={onRescan}>{scanning ? "Scan running" : "Run scan now"}</Menu.Item>
             {admin && <Menu.LinkItem className={menuItem} render={<Link to={`/trackers/${t.id}?tab=share`} />}>Client report link</Menu.LinkItem>}
             <Menu.LinkItem className={menuItem} render={<Link to={`/trackers/${t.id}?tab=settings`} />}>Schedule</Menu.LinkItem>

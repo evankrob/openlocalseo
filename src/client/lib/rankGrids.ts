@@ -30,7 +30,7 @@ export const DATE_RANGES: Array<{ value: DateRange; label: string }> = [
   { value: "this_year", label: "This year" },
   { value: "last_30", label: "Last 30 days" },
   { value: "last_90", label: "Last 90 days" },
-  { value: "last_365", label: "Last 12 months" },
+  { value: "last_365", label: "Last 365 days" },
   { value: "all", label: "All time" },
 ];
 
@@ -88,22 +88,29 @@ export function matchesStatus(t: Pick<TrackerSummary, "latestScan" | "lastComple
   }
 }
 
-const byName = (a: TrackerSummary, b: TrackerSummary) =>
-  a.business.name.localeCompare(b.business.name, undefined, { sensitivity: "base" }) || a.keyword.localeCompare(b.keyword, undefined, { sensitivity: "base" });
+// One shared collator: `localeCompare` with options builds a new one per call, which made a
+// 5,000-row sort take ~100 ms (enough to stall typing).
+const collator = new Intl.Collator(undefined, { sensitivity: "base" });
+
+type Keyed = { t: TrackerSummary; at: number | null };
+const byName = (a: Keyed, b: Keyed) =>
+  collator.compare(a.t.business.name, b.t.business.name) || collator.compare(a.t.keyword, b.t.keyword) || (a.t.id < b.t.id ? -1 : a.t.id > b.t.id ? 1 : 0);
 
 /** Never-scanned trackers sort last in both directions; ties fall back to business name, then keyword. */
 export function sortTrackers(rows: TrackerSummary[], sort: SortKey, dir: SortDir): TrackerSummary[] {
   const sign = dir === "asc" ? 1 : -1;
-  return [...rows].sort((a, b) => {
-    if (sort === "business") return sign * byName(a, b) || a.id.localeCompare(b.id);
-    const at = lastScanAt(a), bt = lastScanAt(b);
-    if (at !== bt) {
-      if (at === null) return 1;
-      if (bt === null) return -1;
-      return sign * (Date.parse(at) - Date.parse(bt));
+  // Parse each date once, not once per comparison.
+  const keyed: Keyed[] = rows.map((t) => { const at = lastScanAt(t); return { t, at: at === null ? null : Date.parse(at) }; });
+  keyed.sort((a, b) => {
+    if (sort === "business") return sign * byName(a, b);
+    if (a.at !== b.at) {
+      if (a.at === null) return 1;
+      if (b.at === null) return -1;
+      return sign * (a.at - b.at);
     }
-    return byName(a, b) || a.id.localeCompare(b.id);
+    return byName(a, b);
   });
+  return keyed.map((k) => k.t);
 }
 
 export type GridListResult = {
@@ -189,4 +196,43 @@ export function paramsFromState(s: GridListState): URLSearchParams {
 export function toggleSort(s: GridListState, key: SortKey): GridListState {
   const dir: SortDir = s.sort === key ? (s.dir === "asc" ? "desc" : "asc") : key === "business" ? "asc" : "desc";
   return { ...s, sort: key, dir, page: 1 };
+}
+
+// ---- small pieces of the page kept here so they are unit-tested ------------------------------
+
+/**
+ * The confirm before "Run scan now". Hosted billing holds credits even with mock data, so the
+ * "nothing is charged" note is for BYOK + mock only (same rule as `scanBreakdown`).
+ */
+export function rescanConfirmText(o: {
+  what: string;
+  estimate: string;
+  billingMode: "byok" | "hosted";
+  dataMode: "mock" | "live";
+  alreadyScanning: number;
+}): string {
+  const charge = o.billingMode === "hosted"
+    ? " Credits are held now and settled at the real cost."
+    : o.dataMode === "mock" ? " Mock data: nothing is charged." : " Upper-bound DataForSEO estimate.";
+  const skipped = o.alreadyScanning ? ` ${o.alreadyScanning} already scanning will be left alone.` : "";
+  return `Run a new scan for ${o.what}? Estimated ${o.estimate}.${charge}${skipped}`;
+}
+
+/**
+ * The search box keeps local state (router updates are transitions, so binding the input to the
+ * URL drops fast keystrokes) and mirrors it to `?q=`. When `?q=` changes, decide whether that is
+ * our own write landing ("ours": keep typing state) or a navigation elsewhere, such as clicking
+ * Dashboard in the nav ("external": reset the box to the URL).
+ * `typed` is the latest value typed; `written` holds values written since the URL last caught up.
+ */
+/**
+ * Reconcile the search box with `?q=` after the URL changes. `pending` lists the values the box
+ * wrote to the URL that it has not yet seen land, oldest first. The URL only moves forward
+ * through that list, so a value at or before the one that landed is spent; anything not in the
+ * list came from elsewhere (e.g. the Dashboard nav link clearing the query) and should win.
+ */
+export function searchSync(urlQ: string, typed: string, pending: readonly string[]): { action: "keep" | "adopt"; pending: string[] } {
+  if (urlQ === typed) return { action: "keep", pending: [] };
+  const i = pending.lastIndexOf(urlQ);
+  return i === -1 ? { action: "adopt", pending: [] } : { action: "keep", pending: pending.slice(i + 1) };
 }

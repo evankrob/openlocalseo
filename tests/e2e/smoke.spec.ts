@@ -85,6 +85,18 @@ test("opens the business Profile & reviews panel", async () => {
   await expect(page.getByText("No profile snapshot yet")).toBeVisible();
 });
 
+test("rank grids search survives fast typing and resets from the Dashboard nav", async () => {
+  await page.goto("/");
+  const search = page.getByRole("searchbox", { name: "Search business or keyword" });
+  await search.pressSequentially(businessName.slice(0, 12), { delay: 0 });
+  await expect(search).toHaveValue(businessName.slice(0, 12));
+  await expect(page).toHaveURL(/[?&]q=/);
+  await expect(page.getByRole("link", { name: new RegExp(businessName) }).first()).toBeVisible();
+  await page.getByRole("link", { name: "Dashboard", exact: true }).first().click();
+  await expect(page).not.toHaveURL(/[?&]q=/);
+  await expect(search).toHaveValue("");
+});
+
 test("creates a public report link and opens it logged out", async ({ browser }) => {
   await page.goto("/");
   await page.getByRole("link", { name: new RegExp(businessName) }).first().click();

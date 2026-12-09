@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DATE_RANGES,
   DEFAULT_STATE,
   gridSizeLabel,
   inRange,
@@ -7,6 +8,8 @@ import {
   mapsUrl,
   matchesSearch,
   paramsFromState,
+  rescanConfirmText,
+  searchSync,
   sortTrackers,
   stateFromParams,
   toggleSort,
@@ -181,5 +184,49 @@ describe("labels", () => {
   it("maps link prefers the place ID", () => {
     expect(mapsUrl({ name: "A & B", address: "1 Main St", placeId: "ChIJabc" })).toBe("https://www.google.com/maps/search/?api=1&query=A%20%26%20B%2C%201%20Main%20St&query_place_id=ChIJabc");
     expect(mapsUrl({ name: "A", address: null, placeId: null })).toBe("https://www.google.com/maps/search/?api=1&query=A");
+  });
+});
+
+describe("rescan confirm text", () => {
+  const base = { what: "3 grids", estimate: "$0.40", alreadyScanning: 0 } as const;
+  it("hosted mode states the credit hold, even with mock data", () => {
+    for (const dataMode of ["mock", "live"] as const) {
+      const text = rescanConfirmText({ ...base, billingMode: "hosted", dataMode });
+      expect(text).toContain("Credits are held now");
+      expect(text).not.toContain("nothing is charged");
+    }
+  });
+  it("only BYOK + mock says nothing is charged", () => {
+    expect(rescanConfirmText({ ...base, billingMode: "byok", dataMode: "mock" })).toBe("Run a new scan for 3 grids? Estimated $0.40. Mock data: nothing is charged.");
+    expect(rescanConfirmText({ ...base, billingMode: "byok", dataMode: "live" })).not.toContain("nothing is charged");
+  });
+  it("mentions grids left alone because they are already scanning", () => {
+    expect(rescanConfirmText({ ...base, billingMode: "byok", dataMode: "live", alreadyScanning: 2 })).toMatch(/2 already scanning will be left alone\.$/);
+  });
+});
+
+describe("search box / URL sync", () => {
+  const typing = ["d", "de", "den", "dent"];
+  it("keeps the typed text while the URL catches up", () => {
+    expect(searchSync("dent", "dent", typing)).toEqual({ action: "keep", pending: [] });
+    // A lagging transition commits an earlier keystroke: keep the typed text, spend that write.
+    expect(searchSync("de", "dent", typing)).toEqual({ action: "keep", pending: ["den", "dent"] });
+  });
+  it("adopts a URL change it did not write (e.g. the Dashboard nav link clearing ?q=)", () => {
+    expect(searchSync("", "dent", typing)).toEqual({ action: "adopt", pending: [] });
+    expect(searchSync("plumb", "dent", ["dent"])).toEqual({ action: "adopt", pending: [] });
+  });
+  it("an earlier cleared box does not mask a later external clear", () => {
+    // Typed "a", cleared it, typed "dent"; the URL landed on "den", then the nav cleared it.
+    const after = searchSync("den", "dent", ["a", "", "d", "de", "den", "dent"]);
+    expect(after.pending).toEqual(["dent"]);
+    expect(searchSync("", "dent", after.pending).action).toBe("adopt");
+  });
+});
+
+describe("date ranges", () => {
+  it("the rolling range is labelled by its real length", () => {
+    expect(DATE_RANGES.find((r) => r.value === "last_365")?.label).toBe("Last 365 days");
+    expect(DATE_RANGES.some((r) => /12 months/.test(r.label))).toBe(false);
   });
 });

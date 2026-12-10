@@ -110,7 +110,7 @@ See [`.env.example`](.env.example) for every variable.
 **Auth modes** (`AUTH_MODE`)
 
 - `local_noauth`: local development only. The Worker refuses any non-loopback hostname in this mode, so a deployed copy left on the default is not open to the internet.
-- `cloudflare_access` (default when unset): validates Cloudflare Access JWTs (`TEAM_DOMAIN`, `POLICY_AUD`). Everyone behind the Access app shares one workspace; the first person is owner.
+- `cloudflare_access` (default when unset): validates Cloudflare Access JWTs (`TEAM_DOMAIN`, `POLICY_AUD`). Everyone behind the Access app shares one workspace; the first person is owner. Optional `ADMIN_EMAILS` (comma-separated) makes those people admins of that workspace when they sign in (also in `local_noauth`); it never downgrades the owner.
 - `hosted`: email + password accounts (PBKDF2, session cookies), multiple workspaces, member roles.
 
 **Billing modes** (`BILLING_MODE`)
@@ -146,6 +146,8 @@ npm run build
 npx wrangler d1 migrations apply DB --remote
 npx wrangler deploy
 ```
+
+The app is not meant to be indexed: `public/robots.txt` disallows everything, `public/_headers` adds `X-Robots-Tag: noindex, nofollow` to static asset responses, and `index.html` carries a `noindex,nofollow` robots meta tag.
 
 The Cron (`15 6 * * *`) starts due monthly scans and Google Business Profile snapshots. MCP clients must reach `/mcp` with a bearer API key, so exclude `/mcp` from the Access policy (API keys authenticate it) or use an Access service token.
 

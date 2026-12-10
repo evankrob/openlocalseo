@@ -25,6 +25,11 @@ export interface Env {
   HOSTED_FREE_CREDITS?: string;
   /** Bearer token for POST /api/admin/credits (hosted top-ups). */
   ADMIN_TOKEN?: string;
+  /**
+   * Comma-separated emails. local_noauth / cloudflare_access: these users get
+   * the admin role in the shared workspace at sign-in (an owner stays owner).
+   */
+  ADMIN_EMAILS?: string;
   TEAM_DOMAIN?: string;
   POLICY_AUD?: string;
   /**

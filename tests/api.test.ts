@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair } from "jose";
 import { createApp, type AppOptions } from "@/worker/app";
+import { ensureSharedWorkspaceMember } from "@/worker/auth/accounts";
 import type { Env } from "@/worker/env";
 import { eq } from "drizzle-orm";
 import { alerts, scans } from "@/worker/db/schema";
@@ -285,6 +286,41 @@ describe("cloudflare_access", () => {
     expect(second.json.workspace).toMatchObject({ id: first.json.workspace.id, role: "member" });
     // members cannot manage API keys
     expect((await call("GET", "/api/api-keys", undefined, { "cf-access-jwt-assertion": await sign("staff@agency.com") })).status).toBe(403);
+  });
+
+  it("ADMIN_EMAILS raises listed members to admin without downgrading the owner", async () => {
+    const h = await createHarness({
+      env: { AUTH_MODE: "cloudflare_access", ADMIN_EMAILS: " Owner@Agency.com, LEAD@agency.com ,," },
+    });
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const jwk = { ...(await exportJWK(publicKey)), kid: "k1", alg: "RS256" };
+    const keys = createLocalJWKSet({ keys: [jwk] });
+    const env = { TEAM_DOMAIN: "https://team.cloudflareaccess.com", POLICY_AUD: "aud123" };
+    const { call } = client(h, env, keys);
+    const me = async (email: string) => {
+      const token = await new SignJWT({ email }).setProtectedHeader({ alg: "RS256", kid: "k1" }).setIssuer(env.TEAM_DOMAIN).setAudience("aud123").setExpirationTime("5m").sign(privateKey);
+      return (await call("GET", "/api/me", undefined, { "cf-access-jwt-assertion": token })).json.workspace.role;
+    };
+
+    // first person is owner even though listed; stays owner on later sign-ins
+    expect(await me("owner@agency.com")).toBe("owner");
+    expect(await me("owner@agency.com")).toBe("owner");
+    // listed (case-insensitive) later sign-in -> admin; unlisted -> member
+    expect(await me("Lead@Agency.com")).toBe("admin");
+    expect(await me("lead@agency.com")).toBe("admin");
+    expect(await me("staff@agency.com")).toBe("member");
+  });
+
+  it("ADMIN_EMAILS upgrades an existing member at their next sign-in; empty changes nothing", async () => {
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth", ADMIN_EMAILS: "" } });
+    const { call } = client(h);
+    expect((await call("GET", "/api/me")).json.workspace.role).toBe("owner");
+
+    expect((await ensureSharedWorkspaceMember(h.deps.db, "late@agency.com")).role).toBe("member");
+    expect((await ensureSharedWorkspaceMember(h.deps.db, "late@agency.com", "owner", [])).role).toBe("member");
+    expect((await ensureSharedWorkspaceMember(h.deps.db, "late@agency.com", "owner", ["late@agency.com"])).role).toBe("admin");
+    // owner (admin@localhost in local_noauth) is never downgraded
+    expect((await ensureSharedWorkspaceMember(h.deps.db, "admin@localhost", "owner", ["admin@localhost"])).role).toBe("owner");
   });
 
   it("fails closed when TEAM_DOMAIN / POLICY_AUD are not configured", async () => {

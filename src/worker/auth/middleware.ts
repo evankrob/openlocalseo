@@ -40,7 +40,7 @@ export async function authenticate(c: Context, options: AuthOptions): Promise<Au
         "AUTH_MODE=local_noauth is for local development only. Set AUTH_MODE=cloudflare_access (or hosted) before deploying.",
       );
     }
-    return ensureSharedWorkspaceMember(db, "admin@localhost");
+    return ensureSharedWorkspaceMember(db, "admin@localhost", "owner", config.adminEmails);
   }
 
   if (config.authMode === "cloudflare_access") {
@@ -54,7 +54,7 @@ export async function authenticate(c: Context, options: AuthOptions): Promise<Au
       teamDomain: env.TEAM_DOMAIN,
       audience: env.POLICY_AUD,
     });
-    return { ...(await ensureSharedWorkspaceMember(db, email)), via: "access" };
+    return { ...(await ensureSharedWorkspaceMember(db, email, "owner", config.adminEmails)), via: "access" };
   }
 
   // hosted: session cookie

@@ -17,6 +17,11 @@ export type AppConfig = {
   rateLimits: RateLimitConfig;
   /** Days to keep prunable rows; 0 = keep forever. */
   retention: RetentionConfig;
+  /**
+   * ADMIN_EMAILS, lowercased and trimmed. In local_noauth / cloudflare_access,
+   * these people get the admin role in the shared workspace when they sign in.
+   */
+  adminEmails: string[];
 };
 
 export type RateLimitConfig = {
@@ -51,6 +56,11 @@ function count(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim() === "") return fallback;
   const n = Number(value);
   return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+/** Comma-separated emails -> lowercased, trimmed, blanks dropped. */
+export function parseEmailList(value: string | undefined): string[] {
+  return (value ?? "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
 }
 
 export function loadConfig(env: Partial<Env>): AppConfig {
@@ -88,5 +98,6 @@ export function loadConfig(env: Partial<Env>): AppConfig {
       apiCallsDays: count(env.RETENTION_API_CALLS_DAYS, DEFAULT_RETENTION.apiCallsDays),
       rateLimitDays: count(env.RETENTION_RATE_LIMIT_ROWS, DEFAULT_RETENTION.rateLimitDays),
     },
+    adminEmails: parseEmailList(env.ADMIN_EMAILS),
   };
 }

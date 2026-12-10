@@ -73,9 +73,16 @@ async function getOrCreateUser(db: Db, email: string, name?: string | null) {
 /**
  * local_noauth and cloudflare_access share one workspace ("default"): an
  * agency's team signs in through Access and sees the same clients. The first
- * person becomes owner, later ones join as members.
+ * person becomes owner, later ones join as members. Emails in `adminEmails`
+ * (ADMIN_EMAILS, already lowercased) are raised from member to admin at
+ * sign-in; an owner is never downgraded.
  */
-export async function ensureSharedWorkspaceMember(db: Db, email: string, firstRole: Role = "owner"): Promise<AuthContext> {
+export async function ensureSharedWorkspaceMember(
+  db: Db,
+  email: string,
+  firstRole: Role = "owner",
+  adminEmails: readonly string[] = [],
+): Promise<AuthContext> {
   const user = await getOrCreateUser(db, email);
   await db.insert(workspaces).values({ id: DEFAULT_WORKSPACE_ID, name: "My workspace", slug: "default" }).onConflictDoNothing();
   const { n } = first(await db
@@ -90,7 +97,15 @@ export async function ensureSharedWorkspaceMember(db: Db, email: string, firstRo
     .select({ role: memberships.role })
     .from(memberships)
     .where(and(eq(memberships.workspaceId, DEFAULT_WORKSPACE_ID), eq(memberships.userId, user.id))), "membership just inserted");
-  return { userId: user.id, email, workspaceId: asWorkspaceId(DEFAULT_WORKSPACE_ID), role: member.role, via: "noauth" };
+  let role = member.role;
+  if (ROLE_RANK[role] < ROLE_RANK.admin && adminEmails.includes(email.trim().toLowerCase())) {
+    await db
+      .update(memberships)
+      .set({ role: "admin" })
+      .where(and(eq(memberships.workspaceId, DEFAULT_WORKSPACE_ID), eq(memberships.userId, user.id)));
+    role = "admin";
+  }
+  return { userId: user.id, email, workspaceId: asWorkspaceId(DEFAULT_WORKSPACE_ID), role, via: "noauth" };
 }
 
 // ---- hosted: email + password ------------------------------------------------

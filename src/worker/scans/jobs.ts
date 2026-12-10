@@ -8,7 +8,9 @@ export type ScanJob =
   /** Google Business Profile snapshot: profile call, then the reviews task_post. */
   | { type: "gbp_snapshot"; snapshotId: string }
   /** Collect the snapshot's reviews task; re-enqueues itself with backoff while pending. */
-  | { type: "gbp_reviews_collect"; snapshotId: string; attempt: number };
+  | { type: "gbp_reviews_collect"; snapshotId: string; attempt: number }
+  /** Deliver a scan webhook event; re-enqueues itself with backoff on failure (see webhooks.ts). */
+  | { type: "webhook_deliver"; deliveryId: string; attempt: number };
 
 export type GbpJob = Extract<ScanJob, { type: "gbp_snapshot" | "gbp_reviews_collect" }>;
 

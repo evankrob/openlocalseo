@@ -12,6 +12,7 @@ An open-source **local SEO map-grid rank tracker**: see where a business shows u
 - **Monthly scheduled scans** via Cron.
 - **White-label client reports**: revocable public links with your logo, colour and footer; print to PDF.
 - **Rank-drop alerts**: each finished scan is compared with the previous one; a meaningful drop raises an alert in the app, over MCP, and optionally to a Slack-compatible webhook.
+- **Scan webhook**: a signed (HMAC-SHA256) `scan.completed` JSON event to your endpoint whenever a scan finishes, with retries and a delivery log. See [Scan webhook](#scan-webhook).
 - **Google Business Profile tracking** (opt-in): rating, review count, review velocity, new reviews with owner-reply status and profile health, snapshotted monthly or on demand. See [Profile & review tracking](#profile--review-tracking).
 - **MCP server** (`run_scan`, `list_scans`, `get_scan`, `list_trackers`, `list_alerts`, `get_gbp_profile`, `list_reviews`) for AI assistants.
 - **Bring your own key** (you pay DataForSEO directly) or **hosted cost-plus billing** (credits, DataForSEO cost + 28%). Per-call cost is recorded either way.
@@ -191,6 +192,82 @@ It is `critical` when ATRP is worse by 5 or SoLV is down by 30 points, otherwise
 Alerts show up under **Alerts** (with an unread count in the sidebar and on the dashboard) and via `GET /api/alerts`, `POST /api/alerts/:id/read`, `POST /api/alerts/read-all`, `GET/PUT /api/alert-settings`.
 
 **Webhook (optional, off by default).** Set a Slack-compatible incoming webhook URL (https only) in the same settings card; each new alert sends one `POST {"text": "..."}` with a 5 second timeout. It is sent once, never retried, and a failure never affects the scan. Only workspace admins can see or change the URL.
+
+## Scan webhook
+
+A signed JSON `POST` to your own endpoint whenever a scan **completes**, so a finished scan can start something else (for example a monthly client-report flow). It fires for manual, scheduled (monthly Cron) and MCP scans; a **failed scan never fires**. It is separate from the Slack-style alert webhook above, which stays unsigned text.
+
+**Setup.** Settings -> **Scan webhook** (admins only): enter the endpoint URL (https on a public host), paste a signing secret of 16+ characters or click **Generate** (a generated secret is shown once; afterwards only its last 4 characters are shown, e.g. `••••3f9a`), tick **Webhook on**, save. **Send test event** posts one signed event with sample data (never a real scan) to the *saved* URL right away; it works before the hook is switched on, and is disabled while the form has unsaved changes. The same card lists the last 10 deliveries with their status, attempts and last HTTP answer. API: `GET`/`PUT /api/webhook-settings` (`{ enabled, url, secret | generateSecret }`), `POST /api/webhook-settings/test`. In `local_noauth` mode (itself loopback only) a receiver on this machine (`localhost`, `127.x.x.x`, `[::1]`, http or https) is also accepted, for trying it against a local server; any other destination still needs https on a public host. These are checks on the URL's name only (lower-cased, trailing dot removed; `localhost`, `*.local`, `*.localhost`, `*.internal`, `*.lan` and bare IP addresses are refused); DNS is not resolved, and in production Workers' `global_fetch_strictly_public` keeps requests off private addresses.
+
+The secret is stored in D1 (it has to be: it signs every request), is never returned by the API after it is set and is never logged; neither is the URL.
+
+**Request.**
+
+```
+POST <your url>
+Content-Type: application/json
+User-Agent: OpenLocalSEO-Webhook/1
+X-OpenLocalSEO-Event: scan.completed
+X-OpenLocalSEO-Delivery: evt_6d6f9f4e2a404d6198c224ad8d0497c9
+X-OpenLocalSEO-Timestamp: 1796848400
+X-OpenLocalSEO-Signature: v1=82fc61a0...  (64 hex chars)
+```
+
+```json
+{
+  "id": "evt_6d6f9f4e2a404d6198c224ad8d0497c9",
+  "event": "scan.completed",
+  "timestamp": "2026-12-09T20:32:46.196Z",
+  "test": false,
+  "data": {
+    "scan": {
+      "id": "9b653d79-4889-4347-9e2d-85b020f212c2",
+      "trackerId": "c24df21c-85ec-4e82-ab0f-dddc497d89f9",
+      "trigger": "manual",
+      "status": "completed",
+      "createdAt": "2026-12-09T20:32:29.903Z",
+      "completedAt": "2026-12-09T20:32:46.186Z",
+      "url": "https://seo.example.com/scans/9b653d79-4889-4347-9e2d-85b020f212c2",
+      "metrics": { "arp": 6.96, "atrp": 6.96, "solv": 34.69, "foundPoints": 49, "top3Points": 17, "scannedPoints": 49, "failedPoints": 0, "skippedPoints": 0 }
+    },
+    "business": { "id": "26c8566f-…", "name": "Maple & Ember Coffee Roasters", "placeId": "ChIJdemoMapleEmber0001", "cid": null, "address": "101 Fictional Ave, Fictionville, NC 27999" },
+    "keyword": "espresso near me",
+    "grid": { "size": 7, "radiusKm": 6.437376, "zoom": 15, "searchType": "maps", "queue": "standard", "device": "mobile", "languageCode": "en", "center": { "lat": 35.7796, "lng": -78.6382 } }
+  }
+}
+```
+
+`trigger` is `manual`, `schedule` or `mcp`. Metrics are as in [How scans work](#how-scans-work) (`arp`/`atrp` can be `null` when nothing was found; `scannedPoints` excludes skipped points). `scan.url` links to the scan in the app, using the address the settings were last saved from; it is `null` if unknown. Test events have `"test": true` and sample data, so ignore them in production flows.
+
+**Verifying the signature.** The signature is `v1=` + 64 lowercase hex characters: HMAC-SHA256 of `"<timestamp>.<raw request body>"` keyed with your secret, where `<timestamp>` is the `X-OpenLocalSEO-Timestamp` header exactly as sent. Check the header formats first, check the HMAC against the **raw** body (before JSON parsing) in constant time, and reject timestamps more than 5 minutes from your clock to stop replays. Only the timestamp and the body are signed, so take the event id from the verified body, not from a header. Node:
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+/** The parsed event when the request is authentic and fresh; null for a forged, stale, malformed or non-JSON request. `rawBody` is the body as a string. */
+export function verifyOpenLocalSeo(secret, headers, rawBody, toleranceSeconds = 300) {
+  const timestamp = String(headers["x-openlocalseo-timestamp"] ?? "");
+  const signature = String(headers["x-openlocalseo-signature"] ?? "");
+  if (!/^[0-9]{1,12}$/.test(timestamp) || !/^v1=[0-9a-f]{64}$/.test(signature)) return null;
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > toleranceSeconds) return null;
+  const expected = createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest(); // 32 bytes
+  if (!timingSafeEqual(Buffer.from(signature.slice(3), "hex"), expected)) return null;
+  try {
+    return JSON.parse(rawBody); // authenticated: dedupe on event.id
+  } catch {
+    return null;
+  }
+}
+
+// Express: app.post("/hooks/olseo", express.raw({ type: "application/json" }), (req, res) => {
+//   const event = verifyOpenLocalSeo(process.env.OLSEO_WEBHOOK_SECRET, req.headers, req.body.toString("utf8"));
+//   if (!event) return res.sendStatus(401);
+//   if (alreadyProcessed(event.id)) return res.sendStatus(200); // retries resend the same id
+//   ... res.sendStatus(200);
+// });
+```
+
+**Delivery and retries.** Each completed scan creates exactly one event (one row per scan and event, created only by the step that finishes the scan, so queue redelivery cannot duplicate it). Delivery runs as its own queue job, so a slow or broken receiver never delays or fails the scan. Any 2xx answer is success; anything else (including a redirect, a network error or the 5 second timeout) is retried after **30 s, 2 min, 10 min and 30 min**, 5 attempts in all, then the event is marked `failed`. Every attempt resends the **same body and event id** with a fresh timestamp and signature. Each attempt is claimed in the database before it is sent, so two copies of the same queue message never both send it. Delivery is still at-least-once (a receiver that answers after our timeout, or a crash after the request left, leads to a retry of an event you may already have), so **dedupe on the `id` of the verified body** (`X-OpenLocalSEO-Delivery` carries the same value for logging, but it is not signed). The daily Cron is the safety net: it creates the event for any scan that completed (after the hook was switched on, within the last 7 days) but has none, for example because the Worker stopped right after the scan finished; and it re-queues events that have been `pending` for over an hour because their queue message was lost (a queue outage, a crash). Such events are sent late rather than lost. The delivery log shows fixed error texts only (`Webhook answered HTTP 503`, `Timed out after 5s`, `Network error: could not reach the webhook URL`, ...), never a raw error message. If the webhook is switched off while an event is waiting, the event is marked failed instead of sent. There is no `scan.failed` event yet.
 
 ## Profile & review tracking
 

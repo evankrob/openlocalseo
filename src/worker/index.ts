@@ -6,6 +6,8 @@ import { handleQueueBatch } from "./queue";
 import { runRetention } from "./retention";
 import type { ScanJob } from "./scans/jobs";
 import { runDueSchedules } from "./scans/schedule";
+import { redispatchStaleWebhooks } from "./webhooks";
+import { errorForLog } from "./lib";
 
 const app = createApp();
 
@@ -19,13 +21,19 @@ export default {
   },
 
   // Daily Cron: start due monthly scans and profile snapshots, reap stuck ones,
-  // then prune old rows (see retention.ts).
+  // re-queue lost scan webhook events, then prune old rows (see retention.ts).
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     const deps = defaultResolveDeps(env);
     const summary = await runDueSchedules(deps);
     console.log("schedule.tick", summary);
     const gbp = await runDueGbpSnapshots(deps);
     console.log("schedule.gbp-tick", { ...gbp, reaped: await reapStaleGbpSnapshots(deps) });
+    try {
+      // Scan webhook events whose queue message was lost (queue outage, crash).
+      console.log("webhook.sweep", await redispatchStaleWebhooks(deps));
+    } catch (error) {
+      console.error("webhook.sweep-failed", { error: errorForLog(error) });
+    }
     try {
       console.log("retention.tick", await runRetention(deps));
     } catch (error) {

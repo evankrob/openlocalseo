@@ -85,7 +85,7 @@ export async function listWorkspaceScans(
 export type TrackerSummary = {
   id: string;
   keyword: string;
-  business: { id: string; name: string; businessType: BusinessType };
+  business: { id: string; name: string; businessType: BusinessType; address: string | null; placeId: string | null };
   gridSize: number;
   radiusKm: number;
   /** Skip rules for future scans (finished scans keep what they ran with). */
@@ -121,7 +121,10 @@ async function latestScanIds(db: Db, workspaceId: string, onlyCompleted: boolean
 
 export async function listTrackerSummaries(db: Db, workspaceId: string): Promise<TrackerSummary[]> {
   const rows = await db
-    .select({ tracker: trackers, business: { id: businesses.id, name: businesses.name, businessType: businesses.businessType } })
+    .select({
+      tracker: trackers,
+      business: { id: businesses.id, name: businesses.name, businessType: businesses.businessType, address: businesses.address, placeId: businesses.placeId },
+    })
     .from(trackers)
     .innerJoin(businesses, eq(businesses.id, trackers.businessId))
     .where(and(eq(trackers.workspaceId, workspaceId), sql`${trackers.archivedAt} IS NULL`))

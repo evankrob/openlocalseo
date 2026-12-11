@@ -121,30 +121,37 @@ See [`.env.example`](.env.example) for every variable.
 
 This repo never deploys or creates resources on its own. To run your own copy, do these steps yourself with your own Cloudflare account (check current Cloudflare plan limits for Queues; jobs are chunked to stay under per-invocation subrequest limits):
 
+Keep the top level of `wrangler.jsonc` for local dev and put your deployed settings in an `env.production` block (copy the one in this repo's `wrangler.jsonc` and swap in your own ids and Access values).
+
 ```bash
 npx wrangler login
+# If your login can see more than one Cloudflare account, pick one for every command below:
+export CLOUDFLARE_ACCOUNT_ID=<your account id>
 
-# 1. Create resources, then put the D1 database_id into wrangler.jsonc
+# 1. Create resources, then put the D1 database_id into env.production in wrangler.jsonc
 npx wrangler d1 create openlocalseo
 npx wrangler r2 bucket create openlocalseo
 npx wrangler queues create openlocalseo-scans
 npx wrangler queues create openlocalseo-scans-dlq
 
 # 2. Protect the app with Cloudflare Access (Zero Trust -> Access -> Applications),
-#    then set in wrangler.jsonc "vars":
+#    then set in env.production "vars":
 #      "AUTH_MODE": "cloudflare_access",
 #      "TEAM_DOMAIN": "https://<your-team>.cloudflareaccess.com",
 #      "POLICY_AUD": "<application AUD tag>"
 
 # 3. Go live with DataForSEO (optional; stay on mock until you are ready)
 #      "DATAFORSEO_MODE": "live"
-npx wrangler secret put DATAFORSEO_API_KEY     # base64 of login:password
+npx wrangler secret put DATAFORSEO_API_KEY --env production   # base64 of login:password
 
-# 4. Migrate and deploy
-npm run build
-npx wrangler d1 migrations apply DB --remote
-npx wrangler deploy
+# 4. Build for production, migrate, deploy
+CLOUDFLARE_ENV=production npm run build
+grep -E '"(AUTH_MODE|DATAFORSEO_MODE|database_id)"' dist/openlocalseo/wrangler.json   # check before uploading
+npx wrangler d1 migrations apply DB --remote --env production
+npx wrangler deploy        # no --env here: it deploys the build in dist/
 ```
+
+**Why the environment goes on the build, not the deploy.** The Cloudflare Vite plugin writes the final Worker config to `dist/openlocalseo/wrangler.json` at build time, and `wrangler deploy` uploads that file. `wrangler deploy --env production` does not switch it. A plain `npm run build` bakes in the top-level local settings (`local_noauth`, mock data, the placeholder D1 id), and deploying that build would ship them. Always build with `CLOUDFLARE_ENV=production` and check the grep output shows your Access mode and real database id.
 
 The app is not meant to be indexed: `public/robots.txt` disallows everything, `public/_headers` adds `X-Robots-Tag: noindex, nofollow` to static asset responses, and `index.html` carries a `noindex,nofollow` robots meta tag.
 

@@ -100,11 +100,11 @@ function Reviews({ businessId }: { businessId: string }) {
   );
 }
 
-function costLabel(quote: GbpQuote, billingMode: "byok" | "hosted") {
-  return billingMode === "hosted" ? `${quote.credits} credits (${fmtUsd(quote.chargedUsd)})` : fmtUsd(quote.chargedUsd);
+function costLabel(quote: GbpQuote) {
+  return fmtUsd(quote.chargedUsd);
 }
 
-export function GbpPanel({ businessId, billingMode }: { businessId: string; billingMode: "byok" | "hosted" }) {
+export function GbpPanel({ businessId }: { businessId: string }) {
   const qc = useQueryClient();
   const overview = useQuery({
     queryKey: gbpKey(businessId),
@@ -139,7 +139,7 @@ export function GbpPanel({ businessId, billingMode }: { businessId: string; bill
             // The quote shown on the button is also the approved ceiling, so the charge cannot be higher.
             onClick={() => refresh.mutate(quote.chargedUsd)}
           >
-            {running ? "Refreshing..." : `Refresh now · ${costLabel(quote, billingMode)}`}
+            {running ? "Refreshing..." : `Refresh now · ${costLabel(quote)}`}
           </Button>
         }
       />
@@ -159,7 +159,7 @@ export function GbpPanel({ businessId, billingMode }: { businessId: string; bill
             Track monthly
           </label>
           <p className="text-xs text-muted-foreground">
-            Est. {costLabel(overview.data.quote, billingMode)} per month.{" "}
+            Est. {costLabel(overview.data.quote)} per month.{" "}
             {business.gbpTracking && business.gbpNextRunAt ? `Next snapshot ${fmtDate(business.gbpNextRunAt)}.` : "Off by default: nothing is fetched until you turn this on or refresh."}
           </p>
         </div>

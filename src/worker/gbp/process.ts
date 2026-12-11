@@ -2,13 +2,11 @@
 //   queued -> running -> completed | failed
 // "gbp_snapshot" makes the profile call and posts the reviews task (the only
 // billed task_post, never replayed), "gbp_reviews_collect" polls it with
-// backoff, and whichever job finishes the snapshot settles the credits and
-// raises alerts. Every step is idempotent: queue messages can be delivered twice.
+// backoff, and whichever job finishes the snapshot raises alerts. Every step is idempotent: queue messages can be delivered twice.
 import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { UNANSWERED_WINDOW, reviewVelocity } from "@/shared/gbp";
-import { GBP_REVIEWS_DEPTH, creditsForProviderUsd, roundUsd } from "@/shared/pricing";
+import { GBP_REVIEWS_DEPTH } from "@/shared/pricing";
 import { createGbpAlertsSafely } from "../alerts";
-import { chargeOverage, refundCredits } from "../billing/credits";
 import { billedProviderFor, providerScope } from "../billing/spend";
 import type { BilledProvider, ReviewsOutcome } from "../dataforseo/types";
 import { apiCalls, businesses, gbpSnapshots, reviews } from "../db/schema";
@@ -100,7 +98,7 @@ async function handleSnapshot(deps: ProcessDeps, snapshotId: string) {
   let billed: BilledProvider;
   let profile;
   try {
-    billed = billedProviderFor(deps, snapshot, providerScope(business));
+    billed = billedProviderFor(deps, providerScope(business));
     profile = await billed.getBusinessProfile({ placeId: business.placeId });
   } catch (error) {
     await recordChargedFailure(deps, snapshot, error);
@@ -234,12 +232,11 @@ async function completeSnapshot(deps: ProcessDeps, snapshot: SnapshotRow, outcom
     .returning({ costUsd: gbpSnapshots.costUsd });
   const [winner] = won;
   if (!winner) return;
-  await settleCredits(deps, snapshot, winner.costUsd);
-  // Inside the same once-only step as settlement; never fails the snapshot.
+  // Inside the once-only completion step; never fails the snapshot.
   await createGbpAlertsSafely(deps, snapshot.id);
 }
 
-/** Fails an active snapshot and settles credits on what was actually spent (nothing spent = full refund). */
+/** Fails an active snapshot (once: only the caller that wins the transition gets true). */
 export async function failSnapshot(deps: ProcessDeps, snapshotId: string, error: string): Promise<boolean> {
   const won = await deps.db
     .update(gbpSnapshots)
@@ -248,24 +245,12 @@ export async function failSnapshot(deps: ProcessDeps, snapshotId: string, error:
     .returning({ costUsd: gbpSnapshots.costUsd });
   const [winner] = won;
   if (!winner) return false;
-  const snapshot = (await loadSnapshot(deps, snapshotId))!;
-  await settleCredits(deps, snapshot, winner.costUsd);
   return true;
-}
-
-/** Bills the real cost against the hold: refund the unused part, or charge the overage. */
-async function settleCredits(deps: ProcessDeps, snapshot: SnapshotRow, costUsd: number) {
-  if (deps.config.billingMode !== "hosted" || snapshot.reservedCredits === 0) return;
-  const billed = creditsForProviderUsd(roundUsd(costUsd), deps.config.markup);
-  await deps.db.update(gbpSnapshots).set({ billedCredits: billed }).where(eq(gbpSnapshots.id, snapshot.id));
-  const { workspaceId, reservedCredits, id } = snapshot;
-  if (billed < reservedCredits) await refundCredits(deps.db, workspaceId, reservedCredits - billed, id, "gbp");
-  else if (billed > reservedCredits) await chargeOverage(deps.db, workspaceId, billed - reservedCredits, id, "gbp");
 }
 
 /**
  * Cron safety net: fails snapshots stuck in an active state (a crashed
- * consumer, a message that exhausted its retries) and returns unspent credits.
+ * consumer, a message that exhausted its retries).
  */
 export async function reapStaleGbpSnapshots(deps: ProcessDeps, olderThanSeconds = 6 * 3600): Promise<number> {
   const cutoff = new Date((deps.now?.() ?? new Date()).getTime() - olderThanSeconds * 1000).toISOString();

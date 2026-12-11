@@ -1,17 +1,11 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { formatLocationCoordinate } from "@/shared/grid";
-import {
-  applyMarkupUsd,
-  creditsForProviderUsd,
-  estimateScanCostUsd,
-  type QueueMode,
-} from "@/shared/pricing";
+import { estimateScanCostUsd, type QueueMode } from "@/shared/pricing";
 import { AppError } from "@/shared/errors";
 import { asScanId, type ScanId, type TrackerId, type WorkspaceId } from "@/shared/ids";
 import type { AppConfig } from "../config";
 import type { Db } from "../db";
 import { businesses, scans, trackers } from "../db/schema";
-import { withCreditHold } from "../billing/spend";
 import { newId, nowIso } from "../lib";
 import type { ScanQueue } from "./jobs";
 import { planTrackerGrid, rulesOf } from "./skip";
@@ -38,37 +32,28 @@ export type ScanQuote = {
   queueMode: QueueMode;
   /** What DataForSEO will charge (upper bound), in USD. */
   providerCostUsd: number;
-  /** What this workspace pays: provider cost, plus markup in hosted mode. */
+  /** What the scan will cost on your DataForSEO account (upper bound); same as providerCostUsd. */
   chargedUsd: number;
-  /** Hosted only: credits held for the scan; 0 in BYOK mode. */
-  credits: number;
 };
 
-export function quoteScan(
-  config: Pick<AppConfig, "billingMode" | "markup">,
-  gridSize: number,
-  queueMode: QueueMode,
-): ScanQuote {
-  return quoteScanPoints(config, gridSize * gridSize, 0, queueMode);
+export function quoteScan(gridSize: number, queueMode: QueueMode): ScanQuote {
+  return quoteScanPoints(gridSize * gridSize, 0, queueMode);
 }
 
 /** The quote for a grid after skipping: `scannablePoints` are charged, `skippedPoints` are free. */
 export function quoteScanPoints(
-  config: Pick<AppConfig, "billingMode" | "markup">,
   scannablePoints: number,
   skippedPoints: number,
   queueMode: QueueMode,
 ): ScanQuote {
   const providerCostUsd = estimateScanCostUsd(scannablePoints, queueMode);
-  const hosted = config.billingMode === "hosted";
   return {
     points: scannablePoints,
     gridPoints: scannablePoints + skippedPoints,
     skippedPoints,
     queueMode,
     providerCostUsd,
-    chargedUsd: hosted ? applyMarkupUsd(providerCostUsd, config.markup) : providerCostUsd,
-    credits: hosted ? creditsForProviderUsd(providerCostUsd, config.markup) : 0,
+    chargedUsd: providerCostUsd,
   };
 }
 
@@ -80,14 +65,14 @@ export type CreateScanOptions = {
 
 const ACTIVE = ["queued", "posting", "polling"] as const;
 
-/** Creates a scan for a tracker, holds credits (hosted) and queues it. */
+/** Creates a scan for a tracker and queues it. */
 export async function createScan(
   deps: ScanDeps,
   workspaceId: WorkspaceId,
   trackerId: TrackerId,
   options: CreateScanOptions,
 ): Promise<{ scanId: ScanId; quote: ScanQuote }> {
-  const { db, queue, config } = deps;
+  const { db, queue } = deps;
   const [tracker] = await db
     .select()
     .from(trackers)
@@ -113,7 +98,7 @@ export async function createScan(
     throw new AppError("VALIDATION_ERROR", "Every point in this grid would be skipped, so there is nothing to scan. Include some points or change the grid.");
   }
 
-  const quote = quoteScanPoints(config, summary.scannablePoints, summary.skippedPoints, tracker.queueMode);
+  const quote = quoteScanPoints(summary.scannablePoints, summary.skippedPoints, tracker.queueMode);
   if (options.maxCostUsd !== undefined && quote.chargedUsd > options.maxCostUsd) {
     throw new AppError(
       "COST_CEILING_EXCEEDED",
@@ -143,7 +128,6 @@ export async function createScan(
       totalPoints: summary.scannablePoints,
       skippedPoints: summary.skippedPoints,
       estimatedCostUsd: quote.providerCostUsd,
-      reservedCredits: quote.credits,
       createdAt: nowIso(deps.now?.()),
     });
   } catch (error) {
@@ -154,26 +138,16 @@ export async function createScan(
     throw error;
   }
 
-  let held = false;
   try {
     await insertPoints(
       db,
       scanId,
       planned.map((p) => ({ id: newId(), row: p.row, col: p.col, lat: p.lat, lng: p.lng, skipReason: p.skip })),
     );
-    await withCreditHold(
-      db,
-      workspaceId,
-      { billingMode: config.billingMode, credits: quote.credits, scope: "scan", refId: scanId },
-      async () => {
-        held = true;
-        await queue.send({ type: "post", scanId });
-      },
-    );
+    await queue.send({ type: "post", scanId });
   } catch (error) {
-    // Nothing was charged yet (the hold failed): remove the half-created scan.
-    // Once the credits are held the row stays so the reaper can refund them.
-    if (!held) await db.delete(scans).where(eq(scans.id, scanId));
+    // Not queued, so nothing was spent: remove the half-created scan.
+    await db.delete(scans).where(eq(scans.id, scanId));
     throw error;
   }
   return { scanId, quote };

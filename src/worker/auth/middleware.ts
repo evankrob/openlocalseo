@@ -1,12 +1,10 @@
 import type { Context } from "hono";
-import { getCookie } from "hono/cookie";
 import type { JWTVerifyGetKey } from "jose";
 import { AppError } from "@/shared/errors";
-import { asWorkspaceId } from "@/shared/ids";
 import type { AppConfig } from "../config";
 import type { Db } from "../db";
 import type { Env } from "../env";
-import { ROLE_RANK, SESSION_COOKIE, ensureSharedWorkspaceMember, getSessionUser, resolveWorkspace, type AuthContext, type Role } from "./accounts";
+import { ROLE_RANK, ensureSharedWorkspaceMember, type AuthContext, type Role } from "./accounts";
 import { remoteAccessKeys, verifyAccessJwt } from "./access";
 import { authenticateApiKey } from "./apikeys";
 
@@ -37,39 +35,24 @@ export async function authenticate(c: Context, options: AuthOptions): Promise<Au
     if (!isLocal) {
       throw new AppError(
         "FORBIDDEN",
-        "AUTH_MODE=local_noauth is for local development only. Set AUTH_MODE=cloudflare_access (or hosted) before deploying.",
+        "AUTH_MODE=local_noauth is for local development only. Set AUTH_MODE=cloudflare_access before deploying.",
       );
     }
     return ensureSharedWorkspaceMember(db, "admin@localhost", "owner", config.adminEmails);
   }
 
-  if (config.authMode === "cloudflare_access") {
-    const token = c.req.header("cf-access-jwt-assertion");
-    if (!token) throw new AppError("UNAUTHENTICATED", "Missing Cloudflare Access token");
-    if (!env.TEAM_DOMAIN || !env.POLICY_AUD) {
-      throw new AppError("INTERNAL_ERROR", "TEAM_DOMAIN and POLICY_AUD must be set when AUTH_MODE=cloudflare_access");
-    }
-    const { email } = await verifyAccessJwt(token, {
-      keys: options.accessKeys ?? remoteAccessKeys(env.TEAM_DOMAIN),
-      teamDomain: env.TEAM_DOMAIN,
-      audience: env.POLICY_AUD,
-    });
-    return { ...(await ensureSharedWorkspaceMember(db, email, "owner", config.adminEmails)), via: "access" };
+  // cloudflare_access: the default for every other AUTH_MODE value.
+  const token = c.req.header("cf-access-jwt-assertion");
+  if (!token) throw new AppError("UNAUTHENTICATED", "Missing Cloudflare Access token");
+  if (!env.TEAM_DOMAIN || !env.POLICY_AUD) {
+    throw new AppError("INTERNAL_ERROR", "TEAM_DOMAIN and POLICY_AUD must be set when AUTH_MODE=cloudflare_access");
   }
-
-  // hosted: session cookie
-  const sessionToken = getCookie(c, SESSION_COOKIE);
-  const user = sessionToken ? await getSessionUser(db, sessionToken) : null;
-  if (!user) throw new AppError("UNAUTHENTICATED", "Sign in to continue");
-  // Cookie-authenticated writes must come from our own origin.
-  if (!["GET", "HEAD", "OPTIONS"].includes(c.req.method)) {
-    const origin = c.req.header("origin");
-    if (origin && new URL(origin).host !== new URL(c.req.url).host) {
-      throw new AppError("FORBIDDEN", "Cross-origin request blocked");
-    }
-  }
-  const workspace = await resolveWorkspace(db, user.id, c.req.header("x-workspace-id"));
-  return { userId: user.id, email: user.email, workspaceId: asWorkspaceId(workspace.id), role: workspace.role, via: "session" };
+  const { email } = await verifyAccessJwt(token, {
+    keys: options.accessKeys ?? remoteAccessKeys(env.TEAM_DOMAIN),
+    teamDomain: env.TEAM_DOMAIN,
+    audience: env.POLICY_AUD,
+  });
+  return { ...(await ensureSharedWorkspaceMember(db, email, "owner", config.adminEmails)), via: "access" };
 }
 
 export function requireRole(auth: AuthContext, minimum: Role) {

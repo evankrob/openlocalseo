@@ -8,10 +8,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { at, must } from "@/shared/assert";
 import { createApp, apiRoutes } from "@/worker/app";
-import { alerts, memberships } from "@/worker/db/schema";
+import { alerts } from "@/worker/db/schema";
 import { findShadowedRoutes, orderRoutes, shadows, type RouteAccess } from "@/worker/routes";
 import { createHarness, type Harness } from "./helpers/harness";
-import { business, client } from "./helpers/http";
+import { business, client, workspaceClient } from "./helpers/http";
 
 const table = apiRoutes();
 const key = (r: { method: string; path: string }) => `${r.method.toUpperCase()} ${r.path}`;
@@ -38,7 +38,7 @@ describe("route ordering", () => {
 
   it("the route table has no shadowed routes, and neither does what Hono registered", async () => {
     expect(findShadowedRoutes(table.map((r) => ({ method: r.method.toUpperCase(), path: r.path })))).toEqual([]);
-    const h = await createHarness({ env: { AUTH_MODE: "hosted" } });
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const app = createApp({ resolveDeps: () => h.deps });
     const registered = app.routes.filter((r) => r.method !== "ALL").map((r) => ({ method: r.method, path: r.path }));
     expect(registered.length).toBeGreaterThan(table.length / 2);
@@ -46,7 +46,7 @@ describe("route ordering", () => {
   });
 
   it("every route Hono serves comes from the table", async () => {
-    const h = await createHarness({ env: { AUTH_MODE: "hosted" } });
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const app = createApp({ resolveDeps: () => h.deps });
     const fromTable = new Set(table.map((r) => key(r)));
     // middleware and the /api/* 404 catch-all are registered with method ALL and wildcard paths
@@ -61,9 +61,6 @@ const PUBLIC_ROUTES = [
   "GET /api/config",
   "GET /api/public/reports/:token",
   "GET /api/public/reports/:token/points/:pointId",
-  "POST /api/auth/signup",
-  "POST /api/auth/login",
-  "POST /api/auth/logout",
 ];
 
 /** Routes that require the admin or owner role. */
@@ -89,24 +86,14 @@ describe("route guards", () => {
   it("the public and admin lists match the table", () => {
     expect([...accessOf("public")].sort()).toEqual([...PUBLIC_ROUTES].sort());
     expect([...accessOf("admin")].sort()).toEqual([...ADMIN_ROUTES].sort());
-    // the two routes with their own credential check
-    expect(accessOf("admin_token")).toEqual(["POST /api/admin/credits"]);
+    // the route with its own credential check
     expect(accessOf("api_key")).toEqual(["ALL /mcp"]);
   });
 
-  describe("in hosted mode", () => {
+  describe("behind Cloudflare Access", () => {
     let h: Harness;
-    let member: ReturnType<typeof client>;
-    let workspaceA: string;
     beforeEach(async () => {
-      h = await createHarness({ env: { AUTH_MODE: "hosted" } });
-      const owner = client(h);
-      await owner.call("POST", "/api/auth/signup", { email: "owner@example.com", password: "correct horse battery" });
-      workspaceA = (await owner.call("GET", "/api/me")).json.workspace.id;
-      member = client(h);
-      await member.call("POST", "/api/auth/signup", { email: "member@example.com", password: "another long password" });
-      const me = (await member.call("GET", "/api/me")).json;
-      await h.db.insert(memberships).values({ workspaceId: workspaceA, userId: me.user.id, role: "member" });
+      h = await createHarness({ env: { AUTH_MODE: "cloudflare_access" } });
     });
 
     it("answers 401 to every non-public route without credentials", async () => {
@@ -129,16 +116,19 @@ describe("route guards", () => {
       }
     });
 
-    it("answers 403 to a plain member on every admin route, and never 403 on the others", async () => {
-      const asMember = { "x-workspace-id": workspaceA };
-      for (const route of table.filter((r) => r.access === "admin" || r.access === "session")) {
-        if (route.path === "/api/workspaces") continue; // creating a workspace is not workspace-scoped
-        const method = route.method.toUpperCase();
-        const res = await member.call(method, probePath(route.path), method === "GET" ? undefined : {}, asMember);
-        const forbidden = res.status === 403;
-        expect([key(route), forbidden]).toEqual([key(route), route.access === "admin"]);
-      }
-    });
+  });
+
+  it("answers 403 to a plain member on every admin route, and never 403 on the others", async () => {
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
+    const workspaceA = (await client(h).call("GET", "/api/me")).json.workspace.id as string;
+    // A member of the shared workspace, calling with an API key that acts with their role.
+    const member = await workspaceClient(h, { workspaceId: workspaceA, role: "member" });
+    for (const route of table.filter((r) => r.access === "admin" || r.access === "session")) {
+      const method = route.method.toUpperCase();
+      const res = await member.call(method, probePath(route.path), method === "GET" ? undefined : {});
+      const forbidden = res.status === 403;
+      expect([key(route), forbidden]).toEqual([key(route), route.access === "admin"]);
+    }
   });
 });
 
@@ -190,11 +180,9 @@ describe("tenant isolation", () => {
   });
 
   it("workspace B gets 404 for workspace A's records on every parameterised route, and nothing of A's changes", async () => {
-    const h = await createHarness({ env: { AUTH_MODE: "hosted" } });
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const a = client(h);
-    const b = client(h);
-    await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-    await b.call("POST", "/api/auth/signup", { email: "b@example.com", password: "another long password" });
+    const b = await workspaceClient(h);
     const wsA = (await a.call("GET", "/api/me")).json.workspace.id as string;
 
     const biz = await a.call("POST", "/api/businesses", business);

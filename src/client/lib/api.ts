@@ -8,18 +8,10 @@ export class ApiError extends Error {
   }
 }
 
-const WORKSPACE_KEY = "olseo_workspace";
-export const getWorkspaceId = () => localStorage.getItem(WORKSPACE_KEY);
-export const setWorkspaceId = (id: string) => localStorage.setItem(WORKSPACE_KEY, id);
-
 export async function api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
-  const workspace = getWorkspaceId();
   const res = await fetch(`/api${path}`, {
     method,
-    headers: {
-      ...(body !== undefined ? { "content-type": "application/json" } : {}),
-      ...(workspace ? { "x-workspace-id": workspace } : {}),
-    },
+    headers: body !== undefined ? { "content-type": "application/json" } : {},
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();

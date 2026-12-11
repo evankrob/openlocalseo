@@ -3,12 +3,11 @@ import type { Geocoder } from "../geocode";
 //   queued -> posting -> polling -> completed | failed
 // "post" submits every grid point (or fans out live searches), "collect" /
 // "live" jobs fetch results for a chunk of points, and whichever job
-// finishes the last point finalizes the scan (metrics, credit settlement).
+// finishes the last point finalizes the scan (metrics, alerts, webhook).
 // Every step is idempotent: queue messages can be delivered twice.
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { computeMetrics, normalizeRank } from "@/shared/metrics";
-import { creditsForProviderUsd, roundUsd } from "@/shared/pricing";
-import { chargeOverage, refundCredits } from "../billing/credits";
+import { roundUsd } from "@/shared/pricing";
 import { billedProviderFor, providerScope } from "../billing/spend";
 import { createAlertsSafely } from "../alerts";
 import { enqueueScanCompletedSafely, handleWebhookJob } from "../webhooks";
@@ -153,7 +152,7 @@ async function handlePost(deps: ProcessDeps, scanId: string) {
 
   for (const group of chunk(points, MAX_TASKS_PER_POST)) {
     try {
-      const result = await billedProviderFor(deps, scan, business && providerScope(business)).postTasks({
+      const result = await billedProviderFor(deps, business ? providerScope(business) : undefined).postTasks({
         keyword: scan.keyword,
         searchType: scan.searchType,
         coordinates: group.map((p) => pointCoordinate(p, scan.zoom)),
@@ -290,7 +289,7 @@ async function handleLive(deps: ProcessDeps, scanId: string, pointIds: string[])
         depth: scan.depth,
       };
       try {
-        const result = await billedProviderFor(deps, scan, providerScope(business)).liveSearch(input);
+        const result = await billedProviderFor(deps, providerScope(business)).liveSearch(input);
         costUsd += result.billing.costUsd;
         billed++;
         const { rank, rows } = interpretResults(point, result.items, business);
@@ -386,7 +385,7 @@ async function finalizeIfDone(deps: ProcessDeps, scanId: string) {
       ? `${failedCount} of ${points.length} points failed (${firstError ?? "unknown error"}); metrics cover the ${completed.length} that completed`
       : null;
 
-  // Only one finalizer wins this transition and settles the credits.
+  // Only one finalizer wins this transition (alerts and webhook fire once).
   const won = await db
     .update(scans)
     .set({
@@ -403,8 +402,7 @@ async function finalizeIfDone(deps: ProcessDeps, scanId: string) {
     .returning({ id: scans.id, costUsd: scans.costUsd });
   const [winner] = won;
   if (!winner) return;
-  await settleCredits(deps, scan, winner.costUsd);
-  // Inside the same once-only step as settlement; never fails the scan.
+  // Inside the once-only finalize step; never fails the scan.
   if (succeeded) {
     await createAlertsSafely(deps, scanId, failedCount);
     // Queues the signed scan.completed webhook (failed scans never fire); never fails the scan.
@@ -412,18 +410,9 @@ async function finalizeIfDone(deps: ProcessDeps, scanId: string) {
   }
 }
 
-/** Bills the real cost against the hold: refund the unused part, or charge the overage. */
-export async function settleCredits(deps: ProcessDeps, scan: ScanRow, costUsd: number) {
-  if (deps.config.billingMode !== "hosted" || scan.reservedCredits === 0) return;
-  const billed = creditsForProviderUsd(costUsd, deps.config.markup);
-  await deps.db.update(scans).set({ billedCredits: billed }).where(eq(scans.id, scan.id));
-  if (billed < scan.reservedCredits) await refundCredits(deps.db, scan.workspaceId, scan.reservedCredits - billed, scan.id);
-  else if (billed > scan.reservedCredits) await chargeOverage(deps.db, scan.workspaceId, billed - scan.reservedCredits, scan.id);
-}
-
 /**
  * Cron safety net: fails scans stuck in an active state (a crashed consumer,
- * a message that exhausted its retries) and returns unspent credits.
+ * a message that exhausted its retries).
  */
 export async function reapStaleScans(deps: ProcessDeps, olderThanSeconds = 6 * 3600): Promise<number> {
   const cutoff = new Date((deps.now?.() ?? new Date()).getTime() - olderThanSeconds * 1000).toISOString();
@@ -437,14 +426,13 @@ export async function reapStaleScans(deps: ProcessDeps, olderThanSeconds = 6 * 3
       .update(scans)
       .set({ status: "failed", error: "Scan timed out and was stopped", completedAt: nowIso(deps.now?.()) })
       .where(and(eq(scans.id, scan.id), inArray(scans.status, ["queued", "posting", "polling"])))
-      .returning({ costUsd: scans.costUsd });
+      .returning({ id: scans.id });
     const [winner] = won;
     if (!winner) continue;
     await deps.db
       .update(scanPoints)
       .set({ status: "failed", error: "Scan timed out" })
       .where(and(eq(scanPoints.scanId, scan.id), inArray(scanPoints.status, ["pending", "posted"])));
-    await settleCredits(deps, scan, winner.costUsd);
     reaped++;
   }
   return reaped;

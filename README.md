@@ -2,6 +2,8 @@
 
 An open-source **local SEO map-grid rank tracker**: see where a business shows up in Google Maps, point by point across its service area, the way Local Falcon or Local Dominator do, on infrastructure you control.
 
+**Self-hosted, bring your own key.** There is no hosted service to sign up for: you deploy your own copy to your Cloudflare account, put your own DataForSEO key in, and DataForSEO bills you directly at its list prices. The app has no accounts, credits or markup of its own.
+
 ![Heatmap](docs/screenshots/heatmap.png)
 
 - **Grid builder**: business + keyword, 3x3 to 13x13 grid, radius in miles or km, fixed zoom, live cost estimate.
@@ -15,7 +17,7 @@ An open-source **local SEO map-grid rank tracker**: see where a business shows u
 - **Scan webhook**: a signed (HMAC-SHA256) `scan.completed` JSON event to your endpoint whenever a scan finishes, with retries and a delivery log. See [Scan webhook](#scan-webhook).
 - **Google Business Profile tracking** (opt-in): rating, review count, review velocity, new reviews with owner-reply status and profile health, snapshotted monthly or on demand. See [Profile & review tracking](#profile--review-tracking).
 - **MCP server** (`run_scan`, `list_scans`, `get_scan`, `list_trackers`, `list_alerts`, `get_gbp_profile`, `list_reviews`, plus `list_businesses`, `create_business`, `create_tracker`, `pause_tracker`, `resume_tracker`) for AI assistants.
-- **Bring your own key** (you pay DataForSEO directly) or **hosted cost-plus billing** (credits, DataForSEO cost + 28%). Per-call cost is recorded either way.
+- **Bring your own key**: you pay DataForSEO directly. The cost DataForSEO reports for every call is recorded (Usage page), and every scan is checked against an approved cost ceiling before it starts.
 
 > **Safe by default.** Out of the box the app uses a **mock DataForSEO provider** with realistic fixtures: no API key, no network calls, no cost. Real scanning is an explicit opt-in (`DATAFORSEO_MODE=live`).
 
@@ -30,7 +32,7 @@ Requires **Node 22+** (Wrangler's requirement).
 
 ```bash
 npm install
-cp .env.example .env          # defaults: mock data, local_noauth, BYOK
+cp .env.example .env          # defaults: mock data, local_noauth
 npm run db:reset:local        # create the local D1 database, apply migrations, load demo data
 npm run dev                   # http://localhost:5173
 ```
@@ -65,11 +67,11 @@ curl -X POST "http://localhost:5173/cdn-cgi/local/explorer/api/local/scheduled?w
 UI / MCP / Cron  ->  createScan  ->  D1 (scan + points)  ->  Queue "post"
 Queue "post":     one task_post per 100 points (Standard/Priority), or fan out live searches
 Queue "collect":  task_get for up to 25 points, re-queues itself while tasks are pending
-last point done:  metrics, credit settlement, scan = completed
+last point done:  metrics, alerts, webhook, scan = completed
 ```
 
 - Every grid point is one SERP. DataForSEO bills at `task_post` time; collecting results is free.
-- Every step is idempotent (queue messages can be delivered twice). A partial unique index allows only one active scan per tracker. A daily Cron also stops scans stuck in an active state and returns held credits.
+- Every step is idempotent (queue messages can be delivered twice). A partial unique index allows only one active scan per tracker. A daily Cron also stops scans stuck in an active state.
 - If some points fail the scan still completes: metrics cover the points that finished and the history shows a note.
 - Raw SERP JSON is archived to R2 (one object per collect job); normalized results live in D1 for the heatmap and competitor view.
 - The **source** (Maps or Local Finder) and **zoom** are fixed per tracker and snapshotted onto each scan, so history stays comparable (see *Accuracy* below).
@@ -89,7 +91,7 @@ A grid point that cannot hold a customer is skipped: greyed out on the heatmap w
 - **Water.** A point is skipped only when it is *on* water (ocean, sounds, bays, lakes, reservoirs) and more than 750 m from the nearest shore (`SHORE_TOLERANCE_M`), so a beach, pier or causeway is always scanned. The data is Natural Earth 10m ocean and lakes (public domain), simplified and bundled into the Worker by `npm run build:water` (about 0.74 MB gzipped as binary, 0.81 MB as the bundled module; lazily imported). Rivers are centre lines in that dataset, so narrow rivers are never skipped. Natural Earth is drawn for 1:10,000,000 maps, which is why the tolerance is generous. Turn it off per tracker with "Skip points on open water".
 - **Outside the service area.** A business is a *storefront* (default: never skipped for being out of area) or a *service-area business*. A service-area business lists the cities, ZIPs or counties it serves; points more than 0.5 mi (805 m) outside them are skipped, but only when every listed area has a boundary. **The app ships no boundaries and Google Business Profile data (as returned by DataForSEO) has none**, so names without a boundary show "Not applied: no boundary data" and skip nothing. You can attach a GeoJSON boundary to each area (for example a US Census TIGER/Line ZCTA, place or county export) on the business page or via `PUT /api/businesses/:id/service-area`.
 - **Your own choices.** Click any point on the new-grid map or the tracker's "Grid points" tab to scan it anyway or skip it. These per-cell overrides, and an optional drawn exclusion circle (off by default), apply to future scans; every scan stores the final status of each point, so history never changes. Changing the grid's size, radius or centre clears the per-cell choices.
-- **Cost.** The quote, credit hold, per-scan ceiling and `quote_scan` MCP tool count only the points that will be scanned (`quote.points`); `POST /api/skip-preview` and `GET /api/trackers/:id/skip-plan` show the plan and quote before anything runs.
+- **Cost.** The quote, the per-scan ceiling and `quote_scan` MCP tool count only the points that will be scanned (`quote.points`); `POST /api/skip-preview` and `GET /api/trackers/:id/skip-plan` show the plan and quote before anything runs.
 
 ### Cost (DataForSEO list prices per SERP, depth <= 100)
 
@@ -111,12 +113,9 @@ See [`.env.example`](.env.example) for every variable.
 
 - `local_noauth`: local development only. The Worker refuses any non-loopback hostname in this mode, so a deployed copy left on the default is not open to the internet.
 - `cloudflare_access` (default when unset): validates Cloudflare Access JWTs (`TEAM_DOMAIN`, `POLICY_AUD`). Everyone behind the Access app shares one workspace; the first person is owner. Optional `ADMIN_EMAILS` (comma-separated) makes those people admins of that workspace when they sign in (also in `local_noauth`); it never downgrades the owner.
-- `hosted`: email + password accounts (PBKDF2, session cookies), multiple workspaces, member roles.
+- Any other value (including the retired `hosted`) means `cloudflare_access`.
 
-**Billing modes** (`BILLING_MODE`)
-
-- `byok`: you pay DataForSEO directly. Costs are tracked, nothing is charged.
-- `hosted`: prepaid credits (1000 credits = $1). A scan holds its marked-up estimate when created and settles on the real cost when finished (unused credits return). New workspaces get `HOSTED_FREE_CREDITS`. Top-ups use `POST /api/admin/credits` with `ADMIN_TOKEN` until a payment provider is connected.
+**Billing.** None in the app: every DataForSEO call uses your own `DATAFORSEO_API_KEY` and DataForSEO bills your account. The Usage page shows the cost DataForSEO reported per call, and a scan or profile refresh is refused if its estimate is above the `maxCostUsd` you approved. (Earlier versions had a hosted mode with email/password accounts and prepaid credits; it was removed. Its database tables are left in place and unused, so upgrading needs no migration.)
 
 ## Self-hosting on Cloudflare
 
@@ -281,7 +280,7 @@ Open a business (**Businesses -> Profile & reviews**) to track its Google Busine
 
 Tracking is **off by default**, because it spends money. Turn on **Track monthly** to snapshot on the 1st of every month from the daily Cron (enabling it spends nothing right away; use **Refresh now** for the baseline), or refresh on demand. A refresh shows its quote on the button and is refused if the estimate is higher. One refresh runs at a time per business.
 
-**Cost.** One snapshot is a Business Profile call (about $0.0054) plus a reviews task (about $0.00075 per 10 reviews; $0.0015 at depth 20): **about $0.007 per business per month**. Both calls are recorded in the usage log. In hosted mode the estimate is held up front, settled on the real cost, and refunded if the snapshot fails (a failed reviews post is never retried, since it may already have been billed).
+**Cost.** One snapshot is a Business Profile call (about $0.0054) plus a reviews task (about $0.00075 per 10 reviews; $0.0015 at depth 20): **about $0.007 per business per month**. Both calls are recorded in the usage log. A failed reviews post is never retried, since it may already have been billed.
 
 **Alerts.** Two more alert kinds, using the same Alerts page, MCP tool and webhook as rank drops: `rating_drop` (rating down by 0.2 or more since the previous completed snapshot; critical at 0.5) and `negative_review` (a review of 2 stars or fewer that is new in this snapshot). One alert per snapshot and kind, and they follow the workspace's alerts on/off switch.
 
@@ -293,16 +292,13 @@ API: `PATCH /api/businesses/:id` (`{"gbpTracking": true}`), `GET /api/businesses
 
 | Rule | Default | Counted per | Variable |
 |---|---|---|---|
-| `POST /api/auth/signup` + `/login`, burst | 10 / minute | client IP (`cf-connecting-ip`) | `RATE_LIMIT_AUTH_PER_MIN` |
-| same endpoints, sustained | 30 / hour | client IP | `RATE_LIMIT_AUTH_PER_HOUR` |
-| `POST /api/auth/login` | 20 / hour | email (any IP) | `RATE_LIMIT_LOGIN_EMAIL_PER_HOUR` |
-| `GET /api/public/reports/*` | 60 / minute | client IP | `RATE_LIMIT_PUBLIC_REPORT_PER_MIN` |
+| `GET /api/public/reports/*` | 60 / minute | client IP (`cf-connecting-ip`) | `RATE_LIMIT_PUBLIC_REPORT_PER_MIN` |
 | starting a scan (`POST /api/trackers/:id/scans`, `POST /api/scans/:id/retry`, MCP `run_scan`) and `POST /api/businesses/:id/gbp/refresh` | 30 / hour | workspace | `RATE_LIMIT_SCANS_PER_HOUR` |
 | any request authenticated with an API key (`/api`, `/mcp`) | 600 / minute | API key | `RATE_LIMIT_API_KEY_PER_MIN` |
 
 A value of `0` turns a rule off. Scheduled scans are not limited.
 
-Two backends sit behind one interface (`src/worker/ratelimit/`). The per-minute rules (`RL_AUTH`, `RL_PUBLIC`, `RL_API_KEY`) use the **Workers Rate Limiting binding** when `wrangler.jsonc` declares it (`ratelimits`); the limit and period then come from wrangler.jsonc and the three per-minute variables above are ignored. Everything else (the hourly rules), and the per-minute rules when the binding is absent (local dev, tests), use a **D1 fixed-window counter** (`rate_limits` table, one upsert per check). The counter is exact but costs a D1 write per request; if the limiter itself errors, the request is let through and the error is logged.
+Two backends sit behind one interface (`src/worker/ratelimit/`). The per-minute rules (`RL_PUBLIC`, `RL_API_KEY`) use the **Workers Rate Limiting binding** when `wrangler.jsonc` declares it (`ratelimits`); the limit and period then come from wrangler.jsonc and the two per-minute variables above are ignored. (`RL_AUTH` in wrangler.jsonc is no longer used.) Everything else (the hourly rule), and the per-minute rules when the binding is absent (local dev, tests), use a **D1 fixed-window counter** (`rate_limits` table, one upsert per check). The counter is exact but costs a D1 write per request; if the limiter itself errors, the request is let through and the error is logged.
 
 **Retention.** The daily Cron prunes after the schedules run, in bounded batches (5000 rows per statement, at most 20 per step; a backlog drains over the next days). It logs a `retention.tick` summary.
 
@@ -312,11 +308,11 @@ Two backends sit behind one interface (`src/worker/ratelimit/`). The per-minute 
 | `api_calls` (the Usage page's call log and monthly spend) | 180 days | `RETENTION_API_CALLS_DAYS` |
 | `rate_limits` rows | 1 day | `RETENTION_RATE_LIMIT_ROWS` |
 
-`0` keeps that data forever. **Scans and scan points (the rank grid and every metric), credits, GBP snapshots and reviews are never pruned.** A scan whose competitor rows are gone keeps its heat map and metrics; its competitor table and per-point lists show "Competitor detail expired after N days", in the app and in public reports.
+`0` keeps that data forever. **Scans and scan points (the rank grid and every metric), GBP snapshots and reviews are never pruned.** A scan whose competitor rows are gone keeps its heat map and metrics; its competitor table and per-point lists show "Competitor detail expired after N days", in the app and in public reports.
 
-**Failed jobs.** Transient errors (DataForSEO 5xx or timeout, D1 busy) retry with exponential backoff (10s, 20s, 40s ... capped at 5 minutes, up to 5 retries). Permanent errors (validation, not found, insufficient credits, bad DataForSEO key) fail the scan at once instead of burning retries. A job that exhausts its retries goes to `openlocalseo-scans-dlq`, which the same Worker consumes: the scan (or Google profile snapshot) is marked `failed` ("Processing failed after retries"), its unfinished points are failed, held credits are settled on what was really spent (hosted mode), and one `job_failed` alert is raised (Alerts page, MCP, webhook). Redelivery changes nothing. A billed DataForSEO task is never posted again.
+**Failed jobs.** Transient errors (DataForSEO 5xx or timeout, D1 busy) retry with exponential backoff (10s, 20s, 40s ... capped at 5 minutes, up to 5 retries). Permanent errors (validation, not found, bad DataForSEO key) fail the scan at once instead of burning retries. A job that exhausts its retries goes to `openlocalseo-scans-dlq`, which the same Worker consumes: the scan (or Google profile snapshot) is marked `failed` ("Processing failed after retries"), its unfinished points are failed, and one `job_failed` alert is raised (Alerts page, MCP, webhook). Redelivery changes nothing. A billed DataForSEO task is never posted again.
 
-Admins see failed scans and snapshots of the last 30 days, with error and cost, under **Settings -> Failed jobs** (`GET /api/ops/failed-jobs`). **Retry** (`POST /api/scans/:id/retry`, failed scans only) starts a new scan for the same tracker with a fresh quote and credit hold; `maxCostUsd` is optional as for any scan.
+Admins see failed scans and snapshots of the last 30 days, with error and cost, under **Settings -> Failed jobs** (`GET /api/ops/failed-jobs`). **Retry** (`POST /api/scans/:id/retry`, failed scans only) starts a new scan for the same tracker with a fresh quote; `maxCostUsd` is optional as for any scan.
 
 ## Testing
 
@@ -330,7 +326,7 @@ TODO (needs a funded DataForSEO key): a manually triggered contract test that ru
 
 | Mocked by default | Real |
 |---|---|
-| DataForSEO (`src/worker/dataforseo/mock.ts`) behind the `DataForSeoProvider` interface | Everything else: D1, Queues, Cron, R2 (local emulation), auth, billing ledger, MCP |
+| DataForSEO (`src/worker/dataforseo/mock.ts`) behind the `DataForSeoProvider` interface | Everything else: D1, Queues, Cron, R2 (local emulation), auth, usage log, MCP |
 
 The live client (`http.ts`) is complete but has **never been run against the real API** in this repository's tests; its tests use recorded-shape fixtures with a stubbed `fetch`. Do a small first scan (3x3) and check the Usage page before relying on it.
 
@@ -344,7 +340,7 @@ The live client (`http.ts`) is complete but has **never been run against the rea
 
 ```
 src/shared/     grid math, metrics, pricing, rank tiers, zod schemas (used by worker + UI)
-src/worker/     Hono API, queue consumer, cron, MCP, D1 (Drizzle), auth, billing, DataForSEO
+src/worker/     Hono API, queue consumer, cron, MCP, D1 (Drizzle), auth, usage log, DataForSEO
 src/client/     React SPA (Vite, Tailwind, TanStack Query, Leaflet, Recharts)
 migrations/     D1 SQL (generated by drizzle-kit from src/worker/db/schema.ts)
 tests/          integration tests on in-memory SQLite with the real migrations
@@ -357,8 +353,8 @@ OpenLocalSEO is MIT-licensed. It is based on **[open-seo](https://github.com/eve
 
 - the Cloudflare Worker setup (wrangler config, Vite plugin, D1/R2/Queues layout);
 - the DataForSEO client: authenticated transport with retry rules, response-envelope status ladder, and per-call cost metadata (`src/worker/dataforseo/envelope.ts`, `http.ts`);
-- bring-your-own-key vs hosted cost-plus billing: cost per call recorded, +28% markup, reserve-then-settle credit holds (`src/shared/pricing.ts`, `src/worker/billing/`);
-- the auth modes (`local_noauth`, `cloudflare_access`, `hosted`), accounts and workspaces;
+- bring-your-own-key cost tracking: cost per call recorded (`src/shared/pricing.ts`, `src/worker/billing/`);
+- the auth modes (`local_noauth`, `cloudflare_access`) and workspaces;
 - the MCP server pattern (stateless Streamable HTTP, per-workspace tools, explicit cost approval);
 - the UI theme tokens and component style.
 

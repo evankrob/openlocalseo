@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { createAlertsForSnapshot, createGbpAlertsSafely, saveAlertSettings } from "@/worker/alerts";
-import { getBalance } from "@/worker/billing/credits";
 import { MockDataForSeo } from "@/worker/dataforseo/mock";
 import type { BilledProvider, DataForSeoProvider, ReviewsOutcome } from "@/worker/dataforseo/types";
 import type { Db } from "@/worker/db";
-import { alerts, apiCalls, businesses, creditLedger, gbpSnapshots, reviews } from "@/worker/db/schema";
+import { alerts, apiCalls, businesses, gbpSnapshots, reviews } from "@/worker/db/schema";
 import { reapStaleGbpSnapshots } from "@/worker/gbp/process";
 import { createGbpSnapshot, runDueGbpSnapshots, setGbpTracking } from "@/worker/gbp/service";
 import { handleScanJob } from "@/worker/scans/process";
@@ -17,11 +16,10 @@ type Calls = { profile: number; post: number; collect: number };
 
 /** Harness whose provider counts calls and can have methods replaced. */
 async function setup(
-  options: { hosted?: boolean; credits?: number; override?: (inner: MockDataForSeo, clock: { now: number }) => Partial<DataForSeoProvider & BilledProvider> } = {},
+  options: { override?: (inner: MockDataForSeo, clock: { now: number }) => Partial<DataForSeoProvider & BilledProvider> } = {},
 ) {
   const calls: Calls = { profile: 0, post: 0, collect: 0 };
   const h = await createHarness({
-    env: options.hosted ? { BILLING_MODE: "hosted" } : {},
     provider: (clock, target) => {
       const inner = new MockDataForSeo({ now: () => clock.now, target });
       const extra = options.override?.(inner, clock) ?? {};
@@ -32,7 +30,7 @@ async function setup(
       });
     },
   });
-  const ws = await seedWorkspace(h.db, options.credits ?? 0);
+  const ws = await seedWorkspace(h.db);
   const businessId = await seedBusiness(h.db, ws, { category: "Coffee shop" });
   return { h, ws, businessId, calls };
 }
@@ -54,7 +52,7 @@ describe("snapshot pipeline", () => {
   it("runs profile -> reviews post -> collect -> completed, records both billed calls and derives the stats", async () => {
     const { h, ws, businessId } = await setup();
     const { snapshotId, quote } = await createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" });
-    expect(quote).toEqual({ reviewsDepth: 20, providerCostUsd: 0.0069, chargedUsd: 0.0069, credits: 0 });
+    expect(quote).toEqual({ reviewsDepth: 20, providerCostUsd: 0.0069, chargedUsd: 0.0069 });
     expect(h.queue.messages.map((m) => m.job)).toEqual([{ type: "gbp_snapshot", snapshotId }]);
     await h.queue.drain(h.deps);
 
@@ -182,7 +180,7 @@ describe("snapshot pipeline", () => {
 
   it("keeps tenants apart: another workspace cannot snapshot this business", async () => {
     const { h, businessId } = await setup();
-    const other = await seedWorkspace(h.db, 0, "ws-2");
+    const other = await seedWorkspace(h.db, "ws-2");
     await expect(createGbpSnapshot(h.deps, other, businessId, { trigger: "manual" })).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(await snapshotsOf(h.db, businessId)).toHaveLength(0);
   });
@@ -199,47 +197,30 @@ describe("snapshot pipeline", () => {
   });
 
   it("a duplicate collect after completion changes nothing", async () => {
-    const { h, ws, businessId } = await setup({ hosted: true, credits: 500 });
+    const { h, ws, businessId, calls } = await setup();
     const { snapshotId } = await createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" });
     await h.queue.drain(h.deps);
-    const balance = await getBalance(h.db, ws);
-    const ledger = await h.db.select().from(creditLedger);
+    const before = firstRow(await h.db.select().from(gbpSnapshots).where(eq(gbpSnapshots.id, snapshotId)), "the snapshot row");
+    const collects = calls.collect;
     await handleScanJob(h.deps, { type: "gbp_reviews_collect", snapshotId, attempt: 0 });
-    expect(await getBalance(h.db, ws)).toBe(balance);
-    expect(await h.db.select().from(creditLedger)).toHaveLength(ledger.length);
+    expect(firstRow(await h.db.select().from(gbpSnapshots).where(eq(gbpSnapshots.id, snapshotId)), "the snapshot row")).toEqual(before);
+    expect(calls.collect).toBe(collects);
     expect(await h.db.select().from(reviews)).toHaveLength(20);
   });
 });
 
-describe("hosted credits", () => {
-  // $0.0069 * 1.28 = $0.008832 -> 9 credits held; the profile call alone is $0.0054 -> 7 credits.
-  const ledgerOf = async (db: Db) => (await db.select().from(creditLedger)).map((l) => [l.reason, l.delta, l.scanId] as const);
-
-  it("holds the marked-up estimate, then settles on the real cost", async () => {
-    const { h, ws, businessId } = await setup({ hosted: true, credits: 500 });
-    const { snapshotId, quote } = await createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" });
-    expect(quote).toMatchObject({ credits: 9, chargedUsd: 0.008832 });
-    expect(await getBalance(h.db, ws)).toBe(491);
+describe("failure paths and cost", () => {
+  it("records the real cost of a completed snapshot", async () => {
+    const { h, ws, businessId } = await setup();
+    const { snapshotId } = await createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" });
     await h.queue.drain(h.deps);
     const snap = firstRow(await h.db.select().from(gbpSnapshots).where(eq(gbpSnapshots.id, snapshotId)), "the snapshot row");
-    expect(snap).toMatchObject({ status: "completed", reservedCredits: 9, billedCredits: 9 });
-    expect(await getBalance(h.db, ws)).toBe(491);
-    // Ledger rows are not linked to a scan (scan_id is a foreign key to scans).
-    expect(await ledgerOf(h.db)).toEqual([["gbp_hold", -9, null]]);
+    expect(snap.status).toBe("completed");
+    expect(snap.costUsd).toBeCloseTo(0.0069, 6);
   });
 
-  it("rejects a snapshot the balance cannot cover and leaves nothing behind", async () => {
-    const { h, ws, businessId } = await setup({ hosted: true, credits: 3 });
-    await expect(createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" })).rejects.toMatchObject({ code: "INSUFFICIENT_CREDITS" });
-    expect(await getBalance(h.db, ws)).toBe(3);
-    expect(await snapshotsOf(h.db, businessId)).toHaveLength(0);
-    expect(h.queue.messages).toHaveLength(0);
-  });
-
-  it("when the reviews post fails: fails the snapshot, never replays the post, refunds the unspent part", async () => {
+  it("when the reviews post fails: fails the snapshot, never replays the post, counts the profile cost", async () => {
     const { h, ws, businessId, calls } = await setup({
-      hosted: true,
-      credits: 500,
       override: () => ({ postReviewsTask: async () => { throw new Error("DataForSEO HTTP 500"); } }),
     });
     await createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" });
@@ -249,11 +230,8 @@ describe("hosted credits", () => {
     expect(snap.error).toContain("Submitting the reviews task failed");
     expect(snap.error).toContain("500");
     expect(calls).toMatchObject({ profile: 1, post: 1, collect: 0 });
-    // The profile call was billed ($0.0054 -> 7 credits); the rest of the hold comes back.
-    expect(snap).toMatchObject({ billedCredits: 7, reservedCredits: 9 });
+    // The profile call was billed ($0.0054); nothing else was.
     expect(snap.costUsd).toBeCloseTo(0.0054, 6);
-    expect(await getBalance(h.db, ws)).toBe(493);
-    expect(await ledgerOf(h.db)).toEqual(expect.arrayContaining([["gbp_hold", -9, null], ["gbp_refund", 2, null]]));
     expect(await h.db.select().from(apiCalls)).toHaveLength(1);
     // The profile numbers fetched before the failure are kept on the failed row, but no reviews are stored.
     expect(snap.rating).not.toBeNull();
@@ -262,8 +240,6 @@ describe("hosted credits", () => {
 
   it("a post that was billed but then rejected still counts its cost", async () => {
     const { h, ws, businessId } = await setup({
-      hosted: true,
-      credits: 500,
       override: () => ({
         postReviewsTask: async () => {
           throw Object.assign(new Error("Invalid Field"), { billing: { path: ["v3", "business_data", "google", "reviews", "task_post"], costUsd: 0.0015 } });
@@ -274,14 +250,10 @@ describe("hosted credits", () => {
     await h.queue.drain(h.deps);
     const snap = await only(snapshotsOf(h.db, businessId));
     expect(snap.costUsd).toBeCloseTo(0.0069, 6);
-    expect(snap.billedCredits).toBe(9);
-    expect(await getBalance(h.db, ws)).toBe(491);
   });
 
-  it("when the profile call fails nothing was spent: the whole hold is refunded and no post is made", async () => {
+  it("when the profile call fails nothing was spent and no post is made", async () => {
     const { h, ws, businessId, calls } = await setup({
-      hosted: true,
-      credits: 500,
       override: () => ({ getBusinessProfile: async () => { throw new Error("DataForSEO HTTP 401"); } }),
     });
     await createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" });
@@ -290,33 +262,29 @@ describe("hosted credits", () => {
     expect(snap.status).toBe("failed");
     expect(snap.error).toContain("Profile lookup failed");
     expect(calls).toMatchObject({ profile: 1, post: 0 });
-    expect(await getBalance(h.db, ws)).toBe(500);
-    expect(await ledgerOf(h.db)).toEqual(expect.arrayContaining([["gbp_refund", 9, null]]));
+    expect(snap.costUsd).toBe(0);
   });
 
   it("an unknown place fails the snapshot and still records the billed empty answer", async () => {
-    const { h, ws } = await setup({ hosted: true, credits: 500 });
+    const { h, ws } = await setup();
     const unknown = await seedBusiness(h.db, ws, { placeId: "ChIJunknown0001" });
     await createGbpSnapshot(h.deps, ws, unknown, { trigger: "manual" });
     await h.queue.drain(h.deps);
     const snap = await only(snapshotsOf(h.db, unknown));
     expect(snap.status).toBe("failed");
     expect(snap.error).toContain("no business profile");
-    expect(snap.billedCredits).toBe(7);
-    expect(await getBalance(h.db, ws)).toBe(493);
+    expect(snap.costUsd).toBeCloseTo(0.0054, 6);
   });
 
-  it("DataForSEO failing the reviews task fails the snapshot and settles on the cost", async () => {
+  it("DataForSEO failing the reviews task fails the snapshot and keeps its cost", async () => {
     const { h, ws, businessId } = await setup({
-      hosted: true,
-      credits: 500,
       override: () => ({ getReviewsTask: async (): Promise<ReviewsOutcome> => ({ status: "failed", message: "Google blocked the request" }) }),
     });
     await createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" });
     await h.queue.drain(h.deps);
     const snap = await only(snapshotsOf(h.db, businessId));
-    expect(snap).toMatchObject({ status: "failed", error: "Google blocked the request", billedCredits: 9 });
-    expect(await getBalance(h.db, ws)).toBe(491);
+    expect(snap).toMatchObject({ status: "failed", error: "Google blocked the request" });
+    expect(snap.costUsd).toBeCloseTo(0.0069, 6);
   });
 
   it("gives up on a reviews task that never finishes, with backoff capped at 5 minutes", async () => {
@@ -332,15 +300,13 @@ describe("hosted credits", () => {
     expect(calls.post).toBe(1);
   });
 
-  it("the reaper fails a snapshot stuck in the queue and returns the hold", async () => {
-    const { h, ws, businessId } = await setup({ hosted: true, credits: 500 });
+  it("the reaper fails a snapshot stuck in the queue", async () => {
+    const { h, ws, businessId } = await setup();
     await createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" });
-    expect(await getBalance(h.db, ws)).toBe(491);
     expect(await reapStaleGbpSnapshots(h.deps)).toBe(0);
     h.clock.now += 7 * 3600 * 1000;
     expect(await reapStaleGbpSnapshots(h.deps)).toBe(1);
     expect((await only(snapshotsOf(h.db, businessId))).status).toBe("failed");
-    expect(await getBalance(h.db, ws)).toBe(500);
     expect(await reapStaleGbpSnapshots(h.deps)).toBe(0);
   });
 });
@@ -370,12 +336,14 @@ describe("monthly schedule", () => {
   });
 
   it("leaves a visible failed snapshot when a scheduled run cannot start, and still moves on", async () => {
-    const { h, ws } = await setup({ hosted: true, credits: 0 });
+    const { h, ws } = await setup();
     const id = await seedBusiness(h.db, ws, { gbpTracking: true, gbpNextRunAt: due });
+    // An earlier snapshot is still running, so the scheduled one cannot start.
+    await createGbpSnapshot(h.deps, ws, id, { trigger: "manual" });
     expect(await runDueGbpSnapshots(h.deps)).toEqual({ started: 0, failed: 1 });
-    const snap = await only(snapshotsOf(h.db, id));
+    const snap = firstRow((await snapshotsOf(h.db, id)).filter((x) => x.trigger === "schedule"), "the scheduled snapshot");
     expect(snap).toMatchObject({ status: "failed", trigger: "schedule" });
-    expect(snap.error).toContain("INSUFFICIENT_CREDITS");
+    expect(snap.error).toContain("SCAN_IN_PROGRESS");
     expect(at(await h.db.select().from(businesses).where(eq(businesses.id, id)), 0).gbpNextRunAt).toBe("2026-11-01T00:00:00.000Z");
   });
 
@@ -388,7 +356,7 @@ describe("monthly schedule", () => {
     expect(await setGbpTracking(h.db, ws, businessId, false, now)).toMatchObject({ gbpTracking: false, gbpNextRunAt: null });
     const noPlace = await seedBusiness(h.db, ws, { placeId: null });
     await expect(setGbpTracking(h.db, ws, noPlace, true, now)).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-    const other = await seedWorkspace(h.db, 0, "ws-2");
+    const other = await seedWorkspace(h.db, "ws-2");
     await expect(setGbpTracking(h.db, other, businessId, true, now)).rejects.toMatchObject({ code: "NOT_FOUND" });
   });
 });

@@ -49,14 +49,14 @@ describe("runDueSchedules (the Cron tick)", () => {
     expect(at(await h.db.select().from(scans).where(eq(scans.trackerId, due.trackerId)), 0).status).toBe("completed");
   });
 
-  it("records a visible failed scan when a scheduled run cannot start (no credits)", async () => {
-    h = await createHarness({ env: { BILLING_MODE: "hosted" } });
-    const ws = await seedWorkspace(h.db, 0);
-    const t = await seedTracker(h.db, ws, monthly("2026-10-14T00:00:00.000Z"));
+  it("records a visible failed scan when a scheduled run cannot start (every point skipped)", async () => {
+    const ws = await seedWorkspace(h.db);
+    const allCells = Array.from({ length: 9 }, (_, i) => ({ row: Math.floor(i / 3), col: i % 3 }));
+    const t = await seedTracker(h.db, ws, { ...monthly("2026-10-14T00:00:00.000Z"), gridSize: 3, skipOverrides: { include: [], exclude: allCells } });
     expect(await runDueSchedules(h.deps)).toMatchObject({ started: 0, failed: 1 });
     const scan = first(await h.db.select().from(scans).where(eq(scans.trackerId, t.trackerId)), "the failed scan row");
     expect(scan).toMatchObject({ status: "failed", trigger: "schedule" });
-    expect(scan.error).toContain("INSUFFICIENT_CREDITS");
+    expect(scan.error).toContain("VALIDATION_ERROR");
     const row = first(await h.db.select().from(trackers).where(eq(trackers.id, t.trackerId)), "the tracker row");
     expect(row.nextRunAt).toBe("2026-11-14T00:00:00.000Z"); // still moves on to next month
   });

@@ -6,8 +6,9 @@ import type { Env } from "@/worker/env";
 import { eq } from "drizzle-orm";
 import { alerts, scans } from "@/worker/db/schema";
 import { GRID_MAX_SIZE, GRID_MIN_SIZE } from "@/shared/grid";
-import { at, first, must } from "@/shared/assert";
+import { at, first } from "@/shared/assert";
 import { createHarness, type Harness } from "./helpers/harness";
+import { workspaceClient } from "./helpers/http";
 
 const origin = "http://localhost:5173";
 const business = { name: "Maple & Ember Coffee Roasters", placeId: "ChIJdemo0000000000000001", domain: "mapleember.example", lat: 35.7796, lng: -78.6382 };
@@ -34,12 +35,12 @@ function client(h: Harness, env: Partial<Env> = {}, accessKeys?: AppOptions["acc
   return { call, setHeaders: (h2: Record<string, string>) => (headers = h2), clearCookie: () => (cookie = "") };
 }
 
-describe("POST /api/estimate matches what createScan holds", () => {
+describe("POST /api/estimate matches what createScan quotes", () => {
   const trackerBody = (businessId: string, gridSize: number, queueMode: string) => ({
     businessId, keyword: "coffee shop", gridSize, queueMode, radius: { value: 3, unit: "mi" }, schedule: { frequency: "none" },
   });
 
-  it("BYOK: the quote equals the scan's estimate for every tracker size, including the maximum", async () => {
+  it("the quote equals the scan's estimate for every tracker size, including the maximum", async () => {
     const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const { call } = client(h);
     const biz = await call("POST", "/api/businesses", business);
@@ -53,7 +54,6 @@ describe("POST /api/estimate matches what createScan holds", () => {
       expect(run.status).toBe(202);
       const [scan] = await h.db.select().from(scans).where(eq(scans.id, run.json.scanId));
       expect(scan?.estimatedCostUsd).toBe(est.json.providerCostUsd);
-      expect(scan?.reservedCredits).toBe(est.json.credits);
       await h.queue.drain(h.deps);
     }
   });
@@ -69,11 +69,11 @@ describe("POST /api/estimate matches what createScan holds", () => {
     expect(run.json.error.code).toBe("COST_CEILING_EXCEEDED");
   });
 
-  it("hosted: returns credits, and the estimate limit equals the tracker limit", async () => {
-    const h = await createHarness({ env: { AUTH_MODE: "local_noauth", BILLING_MODE: "hosted" } });
+  it("charges the provider cost with no markup, and the estimate limit equals the tracker limit", async () => {
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const { call } = client(h);
     const est = await call("POST", "/api/estimate", { gridSize: 7, queueMode: "standard" });
-    expect(est.json).toMatchObject({ points: 49, providerCostUsd: 0.0294, credits: 38 });
+    expect(est.json).toMatchObject({ points: 49, providerCostUsd: 0.0294, chargedUsd: 0.0294 });
     expect((await call("POST", "/api/estimate", { gridSize: GRID_MAX_SIZE, queueMode: "standard" })).status).toBe(200);
     expect((await call("POST", "/api/estimate", { gridSize: GRID_MAX_SIZE + 1, queueMode: "standard" })).status).toBe(400);
     expect((await call("POST", "/api/estimate", { gridSize: GRID_MIN_SIZE - 1, queueMode: "standard" })).status).toBe(400);
@@ -105,7 +105,7 @@ describe("local_noauth: the whole flow over HTTP", () => {
     expect(tracker.json.queueMode).toBe("standard");
 
     const est = await call("POST", "/api/estimate", { gridSize: 13, queueMode: "priority" });
-    expect(est.json).toMatchObject({ points: 169, providerCostUsd: 0.2028, chargedUsd: 0.2028, credits: 0 });
+    expect(est.json).toMatchObject({ points: 169, providerCostUsd: 0.2028, chargedUsd: 0.2028 });
 
     const run = await call("POST", `/api/trackers/${tracker.json.id}/scans`, {});
     expect(run.status).toBe(202);
@@ -135,7 +135,7 @@ describe("local_noauth: the whole flow over HTTP", () => {
     expect(trackers.json[0].lastCompleted.id).toBe(run.json.scanId);
 
     const usage = await call("GET", "/api/usage");
-    expect(usage.json).toMatchObject({ billingMode: "byok", providerCostUsd: 0, scans: 1 });
+    expect(usage.json).toMatchObject({ providerCostUsd: 0, scans: 1 });
     expect(usage.json.simulatedCostUsd).toBeCloseTo(0.015, 6);
   });
 
@@ -207,62 +207,27 @@ describe("local_noauth: the whole flow over HTTP", () => {
   });
 });
 
-describe("hosted accounts and tenant isolation", () => {
+describe("tenant isolation", () => {
   let h: Harness;
   beforeEach(async () => {
-    h = await createHarness({ env: { AUTH_MODE: "hosted", BILLING_MODE: "hosted", HOSTED_FREE_CREDITS: "200" } });
+    h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
   });
 
-  it("signs up with a free-credit workspace, requires a session, and keeps workspaces apart", async () => {
+  it("keeps workspaces apart", async () => {
     const a = client(h);
-    const b = client(h);
-    expect((await a.call("GET", "/api/me")).status).toBe(401);
-
-    const signup = await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-    expect(signup.status).toBe(201);
     const me = await a.call("GET", "/api/me");
     expect(me.json.workspace.role).toBe("owner");
-    expect((await a.call("GET", "/api/usage")).json.credits.balance).toBe(200);
 
     const biz = await a.call("POST", "/api/businesses", business);
     const tracker = await a.call("POST", "/api/trackers", { businessId: biz.json.id, keyword: "coffee shop", gridSize: 7 });
     const run = await a.call("POST", `/api/trackers/${tracker.json.id}/scans`, {});
-    expect(run.json.quote).toMatchObject({ credits: 38 });
-    expect((await a.call("GET", "/api/usage")).json.credits.balance).toBe(162);
+    expect(run.json.quote).toMatchObject({ chargedUsd: 0.0294 });
     await h.queue.drain(h.deps);
 
-    await b.call("POST", "/api/auth/signup", { email: "b@example.com", password: "another long password" });
+    const b = await workspaceClient(h);
     expect((await b.call("GET", `/api/scans/${run.json.scanId}`)).status).toBe(404);
     expect((await b.call("GET", "/api/trackers")).json).toEqual([]);
     expect((await b.call("POST", `/api/trackers/${tracker.json.id}/scans`, {})).status).toBe(404);
-    // asking for a workspace you are not in is refused outright
-    const wsA = me.json.workspace.id;
-    b.setHeaders({ "x-workspace-id": wsA });
-    expect((await b.call("GET", "/api/trackers")).status).toBe(403);
-  });
-
-  it("rejects weak passwords, duplicate emails, bad logins and cross-origin writes", async () => {
-    const a = client(h);
-    expect((await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "short" })).status).toBe(400);
-    await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-    const dup = client(h);
-    expect((await dup.call("POST", "/api/auth/signup", { email: "A@example.com", password: "correct horse battery" })).status).toBe(400);
-    const login = client(h);
-    expect((await login.call("POST", "/api/auth/login", { email: "a@example.com", password: "wrong wrong wrong" })).status).toBe(401);
-    expect((await login.call("POST", "/api/auth/login", { email: "nobody@example.com", password: "wrong wrong wrong" })).status).toBe(401);
-    expect((await login.call("POST", "/api/auth/login", { email: "a@example.com", password: "correct horse battery" })).status).toBe(200);
-    const evil = await login.call("POST", "/api/businesses", business, { origin: "https://evil.example" });
-    expect(evil.status).toBe(403);
-  });
-
-  it("logout invalidates the session server-side", async () => {
-    const a = client(h);
-    const signup = await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-    const oldCookie = at(must(signup.headers.get("set-cookie"), "set-cookie header").split(";"), 0);
-    expect((await a.call("GET", "/api/me", undefined, { cookie: oldCookie })).status).toBe(200);
-    await a.call("POST", "/api/auth/logout", undefined, { cookie: oldCookie });
-    // replaying the stolen/old cookie must no longer work
-    expect((await client(h).call("GET", "/api/me", undefined, { cookie: oldCookie })).status).toBe(401);
   });
 });
 
@@ -451,35 +416,15 @@ describe("MCP server", () => {
   });
 
   it("a key only sees its own workspace", async () => {
-    const h = await createHarness({ env: { AUTH_MODE: "hosted" } });
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const a = client(h);
-    const b = client(h);
-    await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-    await b.call("POST", "/api/auth/signup", { email: "b@example.com", password: "another long password" });
+    const b = await workspaceClient(h);
     const biz = await a.call("POST", "/api/businesses", business);
     const tracker = await a.call("POST", "/api/trackers", { businessId: biz.json.id, keyword: "coffee shop", gridSize: 5 });
-    const bKey = (await b.call("POST", "/api/api-keys", { name: "b" })).json.key as string;
+    const bKey = b.key;
     const res = await mcp(h, bKey, "tools/call", { name: "run_scan", arguments: { trackerId: tracker.json.id, maxCostUsd: 1 } });
     expect(res.json.result.isError).toBe(true);
     expect(res.json.result.content[0].text).toContain("NOT_FOUND");
-  });
-});
-
-describe("hosted top-ups", () => {
-  it("POST /api/admin/credits needs ADMIN_TOKEN, not a user session, and adds credits", async () => {
-    const h = await createHarness({ env: { AUTH_MODE: "hosted", BILLING_MODE: "hosted", HOSTED_FREE_CREDITS: "0" } });
-    const a = client(h);
-    await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-    const wsId = (await a.call("GET", "/api/me")).json.workspace.id;
-    const env = { ADMIN_TOKEN: "s3cret-admin-token" } as Partial<Env>;
-    const admin = client(h, env);
-    expect((await admin.call("POST", "/api/admin/credits", { workspaceId: wsId, credits: 500 })).status).toBe(401);
-    expect((await admin.call("POST", "/api/admin/credits", { workspaceId: wsId, credits: 500 }, { authorization: "Bearer wrong" })).status).toBe(401);
-    // unset token disables the endpoint entirely
-    expect((await a.call("POST", "/api/admin/credits", { workspaceId: wsId, credits: 500 }, { authorization: "Bearer undefined" })).status).toBe(401);
-    const ok = await admin.call("POST", "/api/admin/credits", { workspaceId: wsId, credits: 500 }, { authorization: "Bearer s3cret-admin-token" });
-    expect(ok.status).toBe(200);
-    expect((await a.call("GET", "/api/usage")).json.credits.balance).toBe(500);
   });
 });
 
@@ -490,13 +435,11 @@ describe("alerts API", () => {
     reasons: ["atrp", "solv"],
   });
 
-  /** Two hosted workspaces; A owns a finished scan with two alerts. */
+  /** Two workspaces; A owns a finished scan with two alerts. */
   async function setup() {
-    const h = await createHarness({ env: { AUTH_MODE: "hosted" } });
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const a = client(h);
-    const b = client(h);
-    await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-    await b.call("POST", "/api/auth/signup", { email: "b@example.com", password: "another long password" });
+    const b = await workspaceClient(h);
     const biz = await a.call("POST", "/api/businesses", business);
     const tracker = await a.call("POST", "/api/trackers", { businessId: biz.json.id, keyword: "coffee shop", gridSize: 5 });
     const run = await a.call("POST", `/api/trackers/${tracker.json.id}/scans`, {});

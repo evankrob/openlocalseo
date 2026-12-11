@@ -167,7 +167,7 @@ export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
     {
       title: "Run scan",
       description:
-        "Start a rank-grid scan for a tracker. This spends money (DataForSEO calls, plus markup in hosted mode): show the user the cost and pass the amount they approved as maxCostUsd. The scan is rejected if its estimated charge is higher. Standard-queue scans take minutes; poll get_scan until status is completed.",
+        "Start a rank-grid scan for a tracker. This spends money on your DataForSEO account: show the user the cost and pass the amount they approved as maxCostUsd. The scan is rejected if its estimated charge is higher. Standard-queue scans take minutes; poll get_scan until status is completed.",
       inputSchema: {
         trackerId: z.string().describe("Tracker id from list_trackers."),
         maxCostUsd: z.number().positive().describe("Maximum estimated charge in USD the user approved."),
@@ -529,7 +529,7 @@ export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
     {
       title: "Resume tracker",
       description:
-        "Turn a tracker's automatic monthly scan back on (the web app's \"Monthly\" schedule). Each scheduled scan spends credits like run_scan. day is the day of the month (1-28) and defaults to the tracker's saved day. A tracker that is already on that monthly schedule is left as it is.",
+        "Turn a tracker's automatic monthly scan back on (the web app's \"Monthly\" schedule). Each scheduled scan spends on your DataForSEO account like run_scan. day is the day of the month (1-28) and defaults to the tracker's saved day. A tracker that is already on that monthly schedule is left as it is.",
       inputSchema: {
         trackerId: z.string().describe("Tracker id from list_trackers."),
         day: z.number().int().min(1).max(28).optional().describe("Day of the month to scan on; defaults to the tracker's saved day (1 unless changed)."),

@@ -99,9 +99,9 @@ export function Dashboard() {
       const idle = rows.filter((t) => !isScanning(t));
       if (idle.length === 0) { setNotice({ tone: "danger", text: "Already scanning: wait for the running scan to finish." }); return null; }
       const quotes = await Promise.all(idle.map((t) => quoteFor(t.id)));
-      const total = quotes.reduce((a, x) => ({ chargedUsd: a.chargedUsd + x.chargedUsd, credits: a.credits + x.credits }), { chargedUsd: 0, credits: 0 });
+      const total = { chargedUsd: quotes.reduce((sum, x) => sum + x.chargedUsd, 0) };
       const what = idle.length === 1 ? `"${idle[0]?.business.name} · ${idle[0]?.keyword}"` : `${idle.length} grids`;
-      const text = rescanConfirmText({ what, estimate: chargeLabel(total, me.config.billingMode), billingMode: me.config.billingMode, dataMode: me.config.dataMode, alreadyScanning: rows.length - idle.length });
+      const text = rescanConfirmText({ what, estimate: chargeLabel(total), dataMode: me.config.dataMode, alreadyScanning: rows.length - idle.length });
       if (!confirm(text)) return null;
       return eachTracker(idle, (t) => post(`/trackers/${t.id}/scans`, { maxCostUsd: quotes[idle.indexOf(t)]?.chargedUsd }));
     },

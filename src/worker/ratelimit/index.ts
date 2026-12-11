@@ -1,5 +1,5 @@
 // Rate limiting. Two backends behind one interface:
-//   1. Workers Rate Limiting bindings (RL_AUTH, RL_PUBLIC, RL_API_KEY in
+//   1. Workers Rate Limiting bindings (RL_PUBLIC, RL_API_KEY in
 //      wrangler.jsonc) for the high-volume per-minute rules. A binding has its
 //      own fixed limit/period, so those numbers come from wrangler.jsonc and
 //      the RATE_LIMIT_* env vars are ignored for them.
@@ -21,13 +21,13 @@ export type RateRule = {
   limit: number;
   windowSeconds: number;
   /** Workers binding that enforces this rule when present (per-minute rules only). */
-  binding?: "RL_AUTH" | "RL_PUBLIC" | "RL_API_KEY";
+  binding?: "RL_PUBLIC" | "RL_API_KEY";
 };
 
 export type RateDecision = { ok: true } | { ok: false; retryAfterSeconds: number };
 
 export interface RateLimiter {
-  /** Counts one request for `subject` (an IP, workspace id, key id, email) against the rule. */
+  /** Counts one request for `subject` (an IP, workspace id, key id) against the rule. */
   check(rule: RateRule, subject: string): Promise<RateDecision>;
 }
 
@@ -38,9 +38,6 @@ const HOUR = 3600;
 export function buildRules(limits: RateLimitConfig) {
   const rule = (r: RateRule): RateRule | null => (r.limit > 0 ? r : null);
   return {
-    authMinute: rule({ name: "auth_min", limit: limits.authPerMin, windowSeconds: MINUTE, binding: "RL_AUTH" }),
-    authHour: rule({ name: "auth_hour", limit: limits.authPerHour, windowSeconds: HOUR }),
-    loginEmail: rule({ name: "login_email_hour", limit: limits.loginEmailPerHour, windowSeconds: HOUR }),
     publicReport: rule({ name: "public_report_min", limit: limits.publicReportPerMin, windowSeconds: MINUTE, binding: "RL_PUBLIC" }),
     scans: rule({ name: "scans_hour", limit: limits.scansPerHour, windowSeconds: HOUR }),
     apiKey: rule({ name: "api_key_min", limit: limits.apiKeyPerMin, windowSeconds: MINUTE, binding: "RL_API_KEY" }),
@@ -70,7 +67,7 @@ export class DbRateLimiter implements RateLimiter {
 /** Uses a rule's Workers binding when it is bound, else the fallback. */
 export class BindingRateLimiter implements RateLimiter {
   constructor(
-    private readonly bindings: Pick<Partial<Env>, "RL_AUTH" | "RL_PUBLIC" | "RL_API_KEY">,
+    private readonly bindings: Pick<Partial<Env>, "RL_PUBLIC" | "RL_API_KEY">,
     private readonly fallback: RateLimiter,
   ) {}
 

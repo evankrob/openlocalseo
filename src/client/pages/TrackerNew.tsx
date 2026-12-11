@@ -4,7 +4,7 @@ import { keepPreviousData, useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useOutletContext, useSearchParams } from "react-router-dom";
 import { GRID_DEFAULT_ZOOM, GRID_MAX_SIZE, GRID_MAX_ZOOM, GRID_MIN_SIZE, GRID_MIN_ZOOM, toKm } from "@/shared/grid";
-import { applyMarkupUsd, creditsForProviderUsd, estimateScanCostUsd, type QueueMode } from "@/shared/pricing";
+import { estimateScanCostUsd, type QueueMode } from "@/shared/pricing";
 import { SHORE_TOLERANCE_M } from "@/shared/skip/water";
 import { EMPTY_OVERRIDES, setCellOverride, type SkipOverrides } from "@/shared/skip/plan";
 import { get, post } from "../lib/api";
@@ -63,9 +63,8 @@ export function TrackerNew() {
     // Only the points that will really be searched are charged.
     const points = skipSummary?.scannablePoints ?? size * size;
     const raw = estimateScanCostUsd(points, queueMode);
-    const hosted = me.config.billingMode === "hosted";
-    return { points, raw, charged: hosted ? applyMarkupUsd(raw, me.config.markup) : raw, credits: hosted ? creditsForProviderUsd(raw, me.config.markup) : 0 };
-  }, [size, queueMode, me.config, skipSummary]);
+    return { points, raw, charged: raw };
+  }, [size, queueMode, skipSummary]);
 
   const save = useMutation({
     mutationFn: async (runNow: boolean) => {
@@ -163,9 +162,7 @@ export function TrackerNew() {
                 </p>
               )}
               <p className="mt-1 text-xs text-muted-foreground">
-                {me.config.billingMode === "hosted"
-                  ? `${quote.credits} credits (DataForSEO cost $${quote.raw.toFixed(4)} + ${Math.round((me.config.markup - 1) * 100)}%).`
-                  : `Billed by DataForSEO to your own account. ${me.config.dataMode === "mock" ? "Mock mode: nothing is actually charged." : ""}`}
+                {`Billed by DataForSEO to your own account. ${me.config.dataMode === "mock" ? "Mock mode: nothing is actually charged." : ""}`}
               </p>
             </div>
             <ErrorNote error={save.error} />

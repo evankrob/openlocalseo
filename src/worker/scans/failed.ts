@@ -1,8 +1,8 @@
 // Failing a job for good: used by the dead-letter consumer (retries exhausted)
 // and for permanent errors (retrying cannot help). Both mark the scan or GBP
-// snapshot failed, return the unspent credits and raise one job_failed alert.
-// Idempotent: only the caller that wins the active -> failed transition settles
-// credits and raises the alert, so a redelivered message does nothing. Never
+// snapshot failed and raise one job_failed alert.
+// Idempotent: only the caller that wins the active -> failed transition raises
+// the alert, so a redelivered message does nothing. Never
 // posts to DataForSEO: a billed task_post is not replayed.
 import { and, eq, inArray } from "drizzle-orm";
 import { ZodError } from "zod";
@@ -13,7 +13,7 @@ import { failSnapshot } from "../gbp/process";
 import { nowIso } from "../lib";
 import { failWebhookDelivery } from "../webhooks";
 import type { ScanJob } from "./jobs";
-import { settleCredits, type ProcessDeps } from "./process";
+import type { ProcessDeps } from "./process";
 
 export const DLQ_QUEUE = "openlocalseo-scans-dlq";
 export const FAILED_AFTER_RETRIES = "Processing failed after retries";
@@ -43,8 +43,6 @@ export async function failJob(deps: ProcessDeps, job: ScanJob, reason: string): 
     .update(scanPoints)
     .set({ status: "failed", error: reason })
     .where(and(eq(scanPoints.scanId, scan.id), inArray(scanPoints.status, ["pending", "posted"])));
-  // Settles on the real cost: nothing spent = the whole hold comes back.
-  await settleCredits(deps, scan, winner.costUsd);
   await createJobFailedAlertSafely(deps, { type: "scan", scanId: scan.id }, reason);
   return true;
 }
@@ -59,7 +57,6 @@ const PERMANENT_CODES: ReadonlySet<ErrorCode> = new Set([
   "FORBIDDEN",
   "NOT_FOUND",
   "VALIDATION_ERROR",
-  "INSUFFICIENT_CREDITS",
   "SCAN_IN_PROGRESS",
   "COST_CEILING_EXCEEDED",
   "DATAFORSEO_AUTH_FAILED",
@@ -70,7 +67,7 @@ const TRANSIENT_MESSAGE = /network|fetch failed|connection|timed? ?out|busy|lock
 /**
  * Transient: DataForSEO 5xx / timeout (UPSTREAM_UNAVAILABLE), rate limits, D1
  * busy or overloaded, and anything unrecognised (bounded by max_retries, then
- * the DLQ). Permanent: validation, NOT_FOUND, insufficient credits, bad API
+ * the DLQ). Permanent: validation, NOT_FOUND, bad API
  * key, and programming errors (TypeError and friends).
  */
 export function classifyJobError(error: unknown): ErrorClass {

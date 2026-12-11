@@ -194,7 +194,6 @@ export type ScanDetail = {
     languageCode: string;
     trackerId: string;
     estimatedCostUsd: number;
-    billedCredits: number;
   };
   business: { id: string; name: string; lat: number; lng: number; address: string | null };
   points: Array<{
@@ -295,7 +294,6 @@ export async function getScanDetail(
       languageCode: scan.languageCode,
       trackerId: scan.trackerId,
       estimatedCostUsd: scan.estimatedCostUsd,
-      billedCredits: scan.billedCredits,
     },
     business: { id: business.id, name: business.name, lat: business.lat, lng: business.lng, address: business.address },
     points,

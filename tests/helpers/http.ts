@@ -1,6 +1,9 @@
 import { createApp, type AppOptions } from "@/worker/app";
 import type { Env } from "@/worker/env";
 import { at } from "@/shared/assert";
+import { createApiKey } from "@/worker/auth/apikeys";
+import { memberships, users, workspaces } from "@/worker/db/schema";
+import { newId } from "@/worker/lib";
 import type { Harness } from "./harness";
 
 export const origin = "http://localhost:5173";
@@ -42,4 +45,21 @@ export async function mcpCall(h: Harness, key: string, method: string, params: R
   );
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return { status: res.status, json: (res.status === 200 ? await res.json() : await res.text()) as any };
+}
+
+/**
+ * Another workspace, created directly (self-hosted deployments have no signup): a user, the
+ * workspace, a membership with `role`, and an API key. `call` hits the REST API with that key,
+ * which works on every signed-in route and acts with the creator's role.
+ */
+export async function workspaceClient(h: Harness, opts: { name?: string; email?: string; role?: "owner" | "admin" | "member"; workspaceId?: string } = {}) {
+  const userId = newId();
+  const email = opts.email ?? `${userId}@example.com`;
+  await h.db.insert(users).values({ id: userId, email });
+  const workspaceId = opts.workspaceId ?? newId();
+  if (!opts.workspaceId) await h.db.insert(workspaces).values({ id: workspaceId, name: opts.name ?? "Other workspace", slug: `ws-${workspaceId}` });
+  await h.db.insert(memberships).values({ workspaceId, userId, role: opts.role ?? "owner" });
+  const { key } = await createApiKey(h.db, workspaceId, userId, "test");
+  const { call } = client(h, {}, { authorization: `Bearer ${key}` });
+  return { workspaceId, userId, email, key, call };
 }

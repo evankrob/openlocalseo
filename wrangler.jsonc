@@ -17,9 +17,7 @@
   // locally and `wrangler secret put` when you deploy your own copy.
   "vars": {
     "AUTH_MODE": "local_noauth",
-    "BILLING_MODE": "byok",
-    "DATAFORSEO_MODE": "mock",
-    "BILLING_MARKUP": "1.28"
+    "DATAFORSEO_MODE": "mock"
   },
 
   // Placeholder ids: this file serves local dev (wrangler/miniflare keeps its
@@ -38,7 +36,7 @@
   // Scan pipeline: "post" jobs submit grid tasks to DataForSEO, "poll" jobs
   // collect them. Jobs that exhaust their retries land in the dead-letter
   // queue, which the same Worker consumes (src/worker/queue.ts): it fails the
-  // scan, refunds held credits and raises an alert.
+  // scan and raises an alert.
   "queues": {
     "producers": [{ "binding": "SCAN_QUEUE", "queue": "openlocalseo-scans" }],
     "consumers": [
@@ -76,9 +74,7 @@
       "workers_dev": true,
       "vars": {
         "AUTH_MODE": "cloudflare_access",
-        "BILLING_MODE": "byok",
         "DATAFORSEO_MODE": "live",
-        "BILLING_MARKUP": "1.28",
         "TEAM_DOMAIN": "https://raspy-scene-a7ef.cloudflareaccess.com",
         "POLICY_AUD": "aed019e1fb7fb2bdb326efc1feae1578fe6574c0f85a47a71da6f4c7c7815fec"
       },

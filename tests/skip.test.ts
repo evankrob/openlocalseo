@@ -6,11 +6,10 @@ import { eq } from "drizzle-orm";
 import { at, must } from "@/shared/assert";
 import { buildGrid, formatLocationCoordinate } from "@/shared/grid";
 import { computeMetrics, NOT_FOUND_RANK } from "@/shared/metrics";
-import { creditsForProviderUsd, estimateScanCostUsd } from "@/shared/pricing";
+import { estimateScanCostUsd } from "@/shared/pricing";
 import { DEFAULT_RULES, planSkips, summarizePlan } from "@/shared/skip/plan";
 import { loadWaterIndex } from "@/worker/skip/water";
-import { getBalance } from "@/worker/billing/credits";
-import { apiCalls, creditLedger, scanPoints, scans, trackers } from "@/worker/db/schema";
+import { apiCalls, scanPoints, scans, trackers } from "@/worker/db/schema";
 import { MockDataForSeo } from "@/worker/dataforseo/mock";
 import { getScanDetail } from "@/worker/scans/queries";
 import { updateTracker } from "@/worker/catalog";
@@ -46,8 +45,8 @@ async function expectedPlan(rules = DEFAULT_RULES) {
 
 const coordsOf = (plan: Array<{ lat: number; lng: number }>, zoom = 15) => plan.map((p) => formatLocationCoordinate(p, zoom)).sort();
 
-async function seedCoastal(h: Harness, credits = 0, tracker: Partial<typeof trackers.$inferInsert> = {}) {
-  const ws = await seedWorkspace(h.db, credits);
+async function seedCoastal(h: Harness, tracker: Partial<typeof trackers.$inferInsert> = {}) {
+  const ws = await seedWorkspace(h.db);
   const seeded = await seedTracker(h.db, ws, {
     centerLat: RODANTHE.lat,
     centerLng: RODANTHE.lng,
@@ -89,7 +88,7 @@ describe("skipped points are never sent to the provider", () => {
 
   it("live queue: only scannable points are searched", async () => {
     const { h, posted } = await coastalHarness();
-    const { ws, trackerId } = await seedCoastal(h, 0, { queueMode: "live" });
+    const { ws, trackerId } = await seedCoastal(h, { queueMode: "live" });
     const plan = await expectedPlan();
     await createScan(h.deps, ws, trackerId, { trigger: "manual" });
     await h.queue.drain(h.deps);
@@ -98,36 +97,29 @@ describe("skipped points are never sent to the provider", () => {
   });
 });
 
-describe("credits and the quote cover only scanned points", () => {
-  it("holds the scannable quote, settles on the real cost, and the quote matches the scan", async () => {
-    const { h } = await coastalHarness({ BILLING_MODE: "hosted" });
-    const { ws, trackerId } = await seedCoastal(h, 1000);
+describe("the quote covers only scanned points", () => {
+  it("quotes the scannable points only, and the quote matches the scan's estimate and cost", async () => {
+    const { h } = await coastalHarness();
+    const { ws, trackerId } = await seedCoastal(h);
     const summary = summarizePlan(await expectedPlan());
     const raw = estimateScanCostUsd(summary.scannablePoints, "standard");
-    const credits = creditsForProviderUsd(raw, h.config.markup);
     // The quote is smaller than the full grid's.
-    expect(credits).toBeLessThan(quoteScan(h.config, 7, "standard").credits);
+    expect(raw).toBeLessThan(quoteScan(7, "standard").chargedUsd);
 
     const { scanId, quote } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
-    expect(quote.credits).toBe(credits);
-    expect((await getScan(h.db, scanId)).reservedCredits).toBe(credits);
-    expect(await getBalance(h.db, ws)).toBe(1000 - credits);
+    expect(quote).toMatchObject({ providerCostUsd: raw, chargedUsd: raw });
+    expect((await getScan(h.db, scanId)).estimatedCostUsd).toBe(raw);
 
     await h.queue.drain(h.deps);
-    const scan = await getScan(h.db, scanId);
-    // The mock's real cost equals the estimate, so nothing is refunded or charged on top.
-    expect(scan.billedCredits).toBe(credits);
-    expect(await getBalance(h.db, ws)).toBe(1000 - credits);
-    // Exactly one hold for the scannable quote; no refund and no top-up charge afterwards.
-    const ledger = await h.db.select().from(creditLedger);
-    expect(ledger.map((r) => [r.reason, r.delta])).toEqual([["scan_hold", -credits]]);
+    // The mock's real cost equals the estimate.
+    expect((await getScan(h.db, scanId)).costUsd).toBeCloseTo(raw, 6);
   });
 
   it("the cost ceiling is checked against the scannable quote", async () => {
     const { h } = await coastalHarness();
     const { ws, trackerId } = await seedCoastal(h);
     const { chargedUsd } = (await createScan(h.deps, ws, trackerId, { trigger: "manual", maxCostUsd: 1 })).quote;
-    expect(chargedUsd).toBeLessThan(quoteScan(h.config, 7, "standard").chargedUsd);
+    expect(chargedUsd).toBeLessThan(quoteScan(7, "standard").chargedUsd);
     await h.queue.drain(h.deps);
     // The full-grid price would have been refused at this ceiling; the scannable one is accepted.
     const exact = chargedUsd;
@@ -135,13 +127,12 @@ describe("credits and the quote cover only scanned points", () => {
     await expect(createScan(h.deps, ws, trackerId, { trigger: "manual", maxCostUsd: exact })).resolves.toBeDefined();
   });
 
-  it("a grid where every point is skipped is refused: nothing created, nothing held", async () => {
-    const { h } = await coastalHarness({ BILLING_MODE: "hosted" });
+  it("a grid where every point is skipped is refused: nothing created", async () => {
+    const { h } = await coastalHarness();
     // 6 km out in the Atlantic: all 9 points are deep water.
-    const { ws, trackerId } = await seedCoastal(h, 500, { centerLat: 35.6, centerLng: -74.0, gridSize: 3, radiusKm: 2 });
+    const { ws, trackerId } = await seedCoastal(h, { centerLat: 35.6, centerLng: -74.0, gridSize: 3, radiusKm: 2 });
     await expect(createScan(h.deps, ws, trackerId, { trigger: "manual" })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     expect(await h.db.select().from(scans)).toEqual([]);
-    expect(await getBalance(h.db, ws)).toBe(500);
   });
 });
 
@@ -233,7 +224,7 @@ describe("user overrides", () => {
 
   it("turning auto-skip off scans every point", async () => {
     const { h, posted } = await coastalHarness();
-    const { ws, trackerId } = await seedCoastal(h, 0, { autoSkipWater: false });
+    const { ws, trackerId } = await seedCoastal(h, { autoSkipWater: false });
     const { quote } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
     await h.queue.drain(h.deps);
     expect(quote).toMatchObject({ points: 49, skippedPoints: 0 });

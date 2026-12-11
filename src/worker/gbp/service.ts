@@ -1,17 +1,10 @@
-// Google Business Profile snapshots: quoting, creation (hold credits, queue the
+// Google Business Profile snapshots: quoting, creation (queue the
 // job), the opt-in monthly schedule and the tracking toggle.
 import { and, eq, isNull, lte } from "drizzle-orm";
 import { AppError } from "@/shared/errors";
 import { asBusinessId, asWorkspaceId, type BusinessId, type WorkspaceId } from "@/shared/ids";
-import {
-  GBP_REVIEWS_DEPTH,
-  applyMarkupUsd,
-  creditsForProviderUsd,
-  estimateGbpSnapshotCostUsd,
-} from "@/shared/pricing";
-import { withCreditHold } from "../billing/spend";
+import { GBP_REVIEWS_DEPTH, estimateGbpSnapshotCostUsd } from "@/shared/pricing";
 import { getBusiness } from "../catalog";
-import type { AppConfig } from "../config";
 import { businesses, gbpSnapshots } from "../db/schema";
 import { newId, nowIso } from "../lib";
 import type { ProcessDeps } from "../scans/process";
@@ -21,21 +14,13 @@ export type GbpQuote = {
   reviewsDepth: number;
   /** What DataForSEO will charge (upper bound), in USD. */
   providerCostUsd: number;
-  /** What this workspace pays: provider cost, plus markup in hosted mode. */
+  /** What the snapshot will cost on your DataForSEO account (upper bound); same as providerCostUsd. */
   chargedUsd: number;
-  /** Hosted only: credits held for the snapshot; 0 in BYOK mode. */
-  credits: number;
 };
 
-export function quoteGbpSnapshot(config: Pick<AppConfig, "billingMode" | "markup">): GbpQuote {
+export function quoteGbpSnapshot(): GbpQuote {
   const providerCostUsd = estimateGbpSnapshotCostUsd(GBP_REVIEWS_DEPTH);
-  const hosted = config.billingMode === "hosted";
-  return {
-    reviewsDepth: GBP_REVIEWS_DEPTH,
-    providerCostUsd,
-    chargedUsd: hosted ? applyMarkupUsd(providerCostUsd, config.markup) : providerCostUsd,
-    credits: hosted ? creditsForProviderUsd(providerCostUsd, config.markup) : 0,
-  };
+  return { reviewsDepth: GBP_REVIEWS_DEPTH, providerCostUsd, chargedUsd: providerCostUsd };
 }
 
 export type CreateGbpSnapshotOptions = {
@@ -47,19 +32,19 @@ export type CreateGbpSnapshotOptions = {
 /** Day of the month monthly snapshots run on (same cadence as the default scan schedule). */
 export const GBP_SCHEDULE_DAY = 1;
 
-/** Creates a snapshot for a business, holds credits (hosted) and queues it. */
+/** Creates a snapshot for a business and queues it. */
 export async function createGbpSnapshot(
   deps: ProcessDeps,
   workspaceId: WorkspaceId,
   businessId: BusinessId,
   options: CreateGbpSnapshotOptions,
 ): Promise<{ snapshotId: string; quote: GbpQuote }> {
-  const { db, queue, config } = deps;
+  const { db, queue } = deps;
   const business = await getBusiness(db, workspaceId, businessId);
   if (!business.placeId) {
     throw new AppError("VALIDATION_ERROR", "Profile tracking needs the business's Google place ID.");
   }
-  const quote = quoteGbpSnapshot(config);
+  const quote = quoteGbpSnapshot();
   if (options.maxCostUsd !== undefined && quote.chargedUsd > options.maxCostUsd) {
     throw new AppError(
       "COST_CEILING_EXCEEDED",
@@ -76,7 +61,6 @@ export async function createGbpSnapshot(
       trigger: options.trigger,
       takenAt: nowIso(deps.now?.()),
       status: "queued",
-      reservedCredits: quote.credits,
     });
   } catch (error) {
     // The partial unique index allows one active snapshot per business.
@@ -86,21 +70,11 @@ export async function createGbpSnapshot(
     throw error;
   }
 
-  let held = false;
   try {
-    await withCreditHold(
-      db,
-      workspaceId,
-      { billingMode: config.billingMode, credits: quote.credits, scope: "gbp", refId: snapshotId },
-      async () => {
-        held = true;
-        await queue.send({ type: "gbp_snapshot", snapshotId });
-      },
-    );
+    await queue.send({ type: "gbp_snapshot", snapshotId });
   } catch (error) {
-    // Nothing was charged yet (the hold failed): remove the half-created snapshot.
-    // Once the credits are held the row stays so the failure path can refund them.
-    if (!held) await db.delete(gbpSnapshots).where(eq(gbpSnapshots.id, snapshotId));
+    // Not queued, so nothing was spent: remove the half-created snapshot.
+    await db.delete(gbpSnapshots).where(eq(gbpSnapshots.id, snapshotId));
     throw error;
   }
   return { snapshotId, quote };

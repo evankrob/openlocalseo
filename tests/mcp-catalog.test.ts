@@ -8,7 +8,7 @@ import { businesses, trackers } from "@/worker/db/schema";
 import type { Env } from "@/worker/env";
 import { parsePlaceLink } from "@/worker/mcp/place-link";
 import { createHarness, type Harness } from "./helpers/harness";
-import { business, client, mcpCall, origin } from "./helpers/http";
+import { business, client, mcpCall, origin, workspaceClient } from "./helpers/http";
 
 const call = async (h: Harness, key: string, name: string, args: Record<string, unknown>) => {
   const res = await mcpCall(h, key, "tools/call", { name, arguments: args });
@@ -17,17 +17,14 @@ const call = async (h: Harness, key: string, name: string, args: Record<string, 
   return res.json.result;
 };
 
-/** Two hosted-mode users (two workspaces), each with an API key. */
+/** Two workspaces, each with an API key: A is the local shared workspace, B a second one. */
 async function twoWorkspaces() {
-  const h = await createHarness({ env: { AUTH_MODE: "hosted" } });
+  const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
   h.deps.geocode = async () => ({ lat: 40.1, lng: -75.2, address: "x" });
   const a = client(h);
-  const b = client(h);
-  await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-  await b.call("POST", "/api/auth/signup", { email: "b@example.com", password: "another long password" });
   const aKey = (await a.call("POST", "/api/api-keys", { name: "bot" })).json.key as string;
-  const bKey = (await b.call("POST", "/api/api-keys", { name: "bot" })).json.key as string;
-  return { h, a, b, aKey, bKey };
+  const b = await workspaceClient(h);
+  return { h, a, b, aKey, bKey: b.key };
 }
 
 const strip = <T extends Record<string, unknown>>(row: T, keys: string[]) => Object.fromEntries(Object.entries(row).filter(([k]) => !keys.includes(k)));

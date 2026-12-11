@@ -189,19 +189,12 @@ describe("labels", () => {
 
 describe("rescan confirm text", () => {
   const base = { what: "3 grids", estimate: "$0.40", alreadyScanning: 0 } as const;
-  it("hosted mode states the credit hold, even with mock data", () => {
-    for (const dataMode of ["mock", "live"] as const) {
-      const text = rescanConfirmText({ ...base, billingMode: "hosted", dataMode });
-      expect(text).toContain("Credits are held now");
-      expect(text).not.toContain("nothing is charged");
-    }
-  });
-  it("only BYOK + mock says nothing is charged", () => {
-    expect(rescanConfirmText({ ...base, billingMode: "byok", dataMode: "mock" })).toBe("Run a new scan for 3 grids? Estimated $0.40. Mock data: nothing is charged.");
-    expect(rescanConfirmText({ ...base, billingMode: "byok", dataMode: "live" })).not.toContain("nothing is charged");
+  it("only mock data says nothing is charged", () => {
+    expect(rescanConfirmText({ ...base, dataMode: "mock" })).toBe("Run a new scan for 3 grids? Estimated $0.40. Mock data: nothing is charged.");
+    expect(rescanConfirmText({ ...base, dataMode: "live" })).toBe("Run a new scan for 3 grids? Estimated $0.40. Upper-bound DataForSEO estimate.");
   });
   it("mentions grids left alone because they are already scanning", () => {
-    expect(rescanConfirmText({ ...base, billingMode: "byok", dataMode: "live", alreadyScanning: 2 })).toMatch(/2 already scanning will be left alone\.$/);
+    expect(rescanConfirmText({ ...base, dataMode: "live", alreadyScanning: 2 })).toMatch(/2 already scanning will be left alone\.$/);
   });
 });
 

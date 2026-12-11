@@ -4,7 +4,6 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import "./styles/app.css";
 import { AlertsPage } from "./pages/Alerts";
-import { AuthPage } from "./pages/Auth";
 import { BusinessDetail } from "./pages/BusinessDetail";
 import { Businesses } from "./pages/Businesses";
 import { Dashboard } from "./pages/Dashboard";
@@ -24,8 +23,6 @@ createRoot(document.getElementById("root")!).render(
       <BrowserRouter>
         <Routes>
           <Route path="/r/:token" element={<PublicReport />} />
-          <Route path="/login" element={<AuthPage mode="login" />} />
-          <Route path="/signup" element={<AuthPage mode="signup" />} />
           <Route element={<Shell />}>
             <Route index element={<Dashboard />} />
             <Route path="trackers/new" element={<TrackerNew />} />

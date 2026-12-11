@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { createApp } from "@/worker/app";
 import type { Env } from "@/worker/env";
-import { alerts, creditLedger, gbpSnapshots } from "@/worker/db/schema";
+import { alerts, gbpSnapshots } from "@/worker/db/schema";
+import { workspaceClient } from "./helpers/http";
 import { createHarness, type Harness } from "./helpers/harness";
 import { DAY_MS } from "./helpers/gbp";
 import { at, first as firstRow } from "@/shared/assert";
@@ -72,7 +73,7 @@ describe("GBP API (local_noauth)", () => {
       change: null,
       attempt: null,
       history: [],
-      quote: { providerCostUsd: 0.0069, chargedUsd: 0.0069, credits: 0, reviewsDepth: 20 },
+      quote: { providerCostUsd: 0.0069, chargedUsd: 0.0069, reviewsDepth: 20 },
       monthlyCostUsd: 0.0069,
     });
   });
@@ -177,13 +178,11 @@ describe("GBP API (local_noauth)", () => {
   });
 });
 
-describe("GBP API tenant isolation (hosted accounts)", () => {
+describe("GBP API tenant isolation", () => {
   async function twoWorkspaces() {
-    const h = await createHarness({ env: { AUTH_MODE: "hosted", BILLING_MODE: "hosted", HOSTED_FREE_CREDITS: "100" } });
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const a = client(h);
-    const b = client(h);
-    await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-    await b.call("POST", "/api/auth/signup", { email: "b@example.com", password: "another long password" });
+    const b = await workspaceClient(h);
     const biz = (await a.call("POST", "/api/businesses", business)).json;
     return { h, a, b, biz };
   }
@@ -192,7 +191,6 @@ describe("GBP API tenant isolation (hosted accounts)", () => {
     const { h, a, b, biz } = await twoWorkspaces();
     await a.call("POST", `/api/businesses/${biz.id}/gbp/refresh`);
     await h.queue.drain(h.deps);
-    const bBalance = (await b.call("GET", "/api/usage")).json.credits.balance;
 
     for (const [method, path, body] of [
       ["GET", `/api/businesses/${biz.id}/gbp`, undefined],
@@ -204,28 +202,11 @@ describe("GBP API tenant isolation (hosted accounts)", () => {
       const res = await b.call(method, path, body);
       expect([method, path, res.status, res.json.error.code]).toEqual([method, path, 404, "NOT_FOUND"]);
     }
-    expect((await b.call("GET", "/api/usage")).json.credits.balance).toBe(bBalance);
+    expect((await b.call("GET", "/api/usage")).json.recentCalls).toEqual([]);
     expect(await h.db.select().from(gbpSnapshots)).toHaveLength(1);
     expect((await a.call("GET", `/api/businesses/${biz.id}/gbp`)).json.business.gbpTracking).toBe(false);
     expect((await a.call("GET", `/api/businesses/${biz.id}/reviews`)).json.reviews).toHaveLength(20);
     expect((await b.call("GET", "/api/alerts")).json.alerts).toEqual([]);
-  });
-
-  it("holds credits for the refresh, settles on the cost, and refuses without a balance", async () => {
-    const { h, a, biz } = await twoWorkspaces();
-    const before = (await a.call("GET", "/api/usage")).json.credits.balance;
-    const started = await a.call("POST", `/api/businesses/${biz.id}/gbp/refresh`);
-    expect(started.json.quote).toMatchObject({ credits: 9, chargedUsd: 0.008832 });
-    expect((await a.call("GET", "/api/usage")).json.credits.balance).toBe(before - 9);
-    await h.queue.drain(h.deps);
-    expect((await a.call("GET", "/api/usage")).json.credits.balance).toBe(before - 9);
-    expect((await h.db.select().from(creditLedger)).map((l) => l.reason)).toContain("gbp_hold");
-
-    // Drain the balance, then a refresh is refused up front.
-    await h.db.update((await import("@/worker/db/schema")).workspaces).set({ creditBalance: 2 });
-    const refused = await a.call("POST", `/api/businesses/${biz.id}/gbp/refresh`);
-    expect(refused.status).toBe(402);
-    expect(refused.json.error.code).toBe("INSUFFICIENT_CREDITS");
   });
 
   it("MCP get_gbp_profile and list_reviews are scoped to the key's workspace", async () => {
@@ -233,7 +214,7 @@ describe("GBP API tenant isolation (hosted accounts)", () => {
     await a.call("POST", `/api/businesses/${biz.id}/gbp/refresh`);
     await h.queue.drain(h.deps);
     const aKey = (await a.call("POST", "/api/api-keys", { name: "a" })).json.key as string;
-    const bKey = (await b.call("POST", "/api/api-keys", { name: "b" })).json.key as string;
+    const bKey = b.key;
 
     const profile = await mcp(h, aKey, "get_gbp_profile", { businessId: biz.id });
     expect(profile.isError).toBeUndefined();
@@ -267,7 +248,6 @@ describe("GBP API tenant isolation (hosted accounts)", () => {
     const first = firstRow(await h.db.select().from(gbpSnapshots), "the first snapshot");
     await h.db.update(gbpSnapshots).set({ rating: 5.6 }).where(eq(gbpSnapshots.id, first.id));
     h.clock.now += 35 * DAY_MS;
-    await h.db.update((await import("@/worker/db/schema")).workspaces).set({ creditBalance: 500 });
     await a.call("POST", `/api/businesses/${biz.id}/gbp/refresh`);
     await h.queue.drain(h.deps);
     expect((await h.db.select().from(alerts)).map((r) => r.kind)).toContain("rating_drop");

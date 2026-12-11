@@ -158,7 +158,7 @@ function FailedJobsCard() {
   const jobs = q.data?.jobs ?? [];
   return (
     <Card>
-      <CardHeader title="Failed jobs" description="Scans and Google profile refreshes that failed in the last 30 days. Held credits are returned automatically. Retrying starts a new scan with a fresh cost estimate; it never reuses the failed scan's DataForSEO tasks." />
+      <CardHeader title="Failed jobs" description="Scans and Google profile refreshes that failed in the last 30 days. Retrying starts a new scan with a fresh cost estimate; it never reuses the failed scan's DataForSEO tasks." />
       <div className="px-5 pb-1 pt-3"><ErrorNote error={q.error ?? retry.error} /></div>
       {jobs.length === 0 ? (
         <EmptyState title="No failed jobs" />
@@ -170,7 +170,7 @@ function FailedJobsCard() {
               <tr key={`${j.kind}-${j.id}`}>
                 <Td>{j.businessName}<div className="text-xs text-muted-foreground">{j.kind === "scan" ? `Scan “${j.keyword}”` : "Google profile"}</div></Td>
                 <Td className="max-w-xs text-sm">{j.error ?? "Unknown error"}</Td>
-                <Td className="whitespace-nowrap tabular-nums">{fmtUsd(j.costUsd)}{j.billedCredits > 0 && <div className="text-xs text-muted-foreground">{j.billedCredits} credits</div>}</Td>
+                <Td className="whitespace-nowrap tabular-nums">{fmtUsd(j.costUsd)}</Td>
                 <Td className="whitespace-nowrap text-xs">{fmtDateTime(j.createdAt)}</Td>
                 <Td className="whitespace-nowrap text-right">
                   {j.kind === "scan" && <Button size="sm" variant="outline" disabled={retry.isPending} onClick={() => retry.mutate(j.id)}>Retry</Button>}

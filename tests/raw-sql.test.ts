@@ -25,7 +25,6 @@ const SQL_ALLOW_LIST: Record<string, string> = {
   "src/worker/scans/queries.ts": "latest-scan window function (typed via queryRows)",
   "src/worker/scans/process.ts": "atomic cost accumulation",
   "src/worker/gbp/process.ts": "atomic cost accumulation",
-  "src/worker/billing/credits.ts": "conditional balance updates",
   "src/worker/billing/usage.ts": "typed count/sum aggregates",
   "src/worker/alerts.ts": "coalesce join, unread count",
   "src/worker/ratelimit/index.ts": "fixed-window upsert increment",

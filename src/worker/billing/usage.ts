@@ -1,12 +1,10 @@
 import { and, desc, eq, gte, sql } from "drizzle-orm";
 import { first } from "@/shared/assert";
-import { creditsToUsd } from "@/shared/pricing";
 import type { Db } from "../db";
-import { apiCalls, creditLedger, scans } from "../db/schema";
-import { getBalance } from "./credits";
+import { apiCalls, scans } from "../db/schema";
 
-/** Cost tracking summary for the Usage page: provider spend, scans, balance. */
-export async function getUsageSummary(db: Db, workspaceId: string, billingMode: "byok" | "hosted", now = new Date()) {
+/** Cost tracking summary for the Usage page: what your DataForSEO key spent, and scans. */
+export async function getUsageSummary(db: Db, workspaceId: string, now = new Date()) {
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
   // Aggregate selects (no GROUP BY) always return exactly one row.
   const month = first(await db
@@ -41,19 +39,7 @@ export async function getUsageSummary(db: Db, workspaceId: string, billingMode: 
     .orderBy(desc(apiCalls.createdAt))
     .limit(25);
 
-  const hosted = billingMode === "hosted";
-  const ledger = hosted
-    ? await db
-        .select({ id: creditLedger.id, delta: creditLedger.delta, reason: creditLedger.reason, scanId: creditLedger.scanId, createdAt: creditLedger.createdAt })
-        .from(creditLedger)
-        .where(eq(creditLedger.workspaceId, workspaceId))
-        .orderBy(desc(creditLedger.createdAt))
-        .limit(25)
-    : [];
-  const balance = hosted ? await getBalance(db, workspaceId) : null;
-
   return {
-    billingMode,
     monthStart,
     /** Real DataForSEO spend this month (live calls only). */
     providerCostUsd: Number(month.costUsd),
@@ -62,7 +48,6 @@ export async function getUsageSummary(db: Db, workspaceId: string, billingMode: 
     /** Simulated cost from the mock provider; never real money. */
     simulatedCostUsd: Number(mock.costUsd),
     scans: Number(scanCount.n),
-    credits: hosted ? { balance, balanceUsd: creditsToUsd(balance ?? 0), ledger } : null,
     recentCalls,
   };
 }

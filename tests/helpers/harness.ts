@@ -66,8 +66,8 @@ export async function createHarness(opts: {
   return { db, clock, queue, config, provider, raw, deps };
 }
 
-export async function seedWorkspace(db: Db, credits = 0, id = "ws-1") {
-  await db.insert(workspaces).values({ id, name: "Test Workspace", slug: id, creditBalance: credits });
+export async function seedWorkspace(db: Db, id = "ws-1") {
+  await db.insert(workspaces).values({ id, name: "Test Workspace", slug: id });
   return asWorkspaceId(id);
 }
 

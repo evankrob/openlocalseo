@@ -2,7 +2,7 @@
 //   openlocalseo-scans      job messages; transient errors retry with backoff,
 //                           permanent ones fail the scan/snapshot right away.
 //   openlocalseo-scans-dlq  messages that exhausted their retries; the scan or
-//                           snapshot is failed, credits refunded, alert raised.
+//                           snapshot is failed and an alert raised.
 import { FAILED_AFTER_RETRIES, DLQ_QUEUE, classifyJobError, failJob, permanentFailureReason, retryDelaySeconds } from "./scans/failed";
 import type { ScanJob } from "./scans/jobs";
 import { handleScanJob, type ProcessDeps } from "./scans/process";

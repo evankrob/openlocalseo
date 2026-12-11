@@ -5,7 +5,6 @@ import type { TrackerId, WorkspaceId } from "@/shared/ids";
 import type { SkipPreviewInput } from "@/shared/schemas";
 import { DEFAULT_RULES } from "@/shared/skip/plan";
 import { getBusiness, getTracker } from "../catalog";
-import type { AppConfig } from "../config";
 import type { Db } from "../db";
 import { asBusinessId } from "@/shared/ids";
 import { quoteScanPoints, type ScanQuote } from "./service";
@@ -16,7 +15,7 @@ export type SkipPreview = GridPlan & {
   quote: ScanQuote;
 };
 
-type Deps = { db: Db; config: Pick<AppConfig, "billingMode" | "markup"> };
+type Deps = { db: Db };
 
 /** The plan a saved tracker's next scan would use (current rules and overrides). */
 export async function previewTrackerSkips(deps: Deps, workspaceId: WorkspaceId, trackerId: TrackerId): Promise<SkipPreview> {
@@ -29,7 +28,7 @@ export async function previewTrackerSkips(deps: Deps, workspaceId: WorkspaceId, 
     { centerLat: tracker.centerLat, centerLng: tracker.centerLng, size: tracker.gridSize, radiusKm: tracker.radiusKm },
     rulesOf(tracker),
   );
-  return { ...plan, quote: quoteScanPoints(deps.config, plan.summary.scannablePoints, plan.summary.skippedPoints, tracker.queueMode) };
+  return { ...plan, quote: quoteScanPoints(plan.summary.scannablePoints, plan.summary.skippedPoints, tracker.queueMode) };
 }
 
 /** The plan for a grid that has not been saved yet (the "new grid" form). */
@@ -51,5 +50,5 @@ export async function previewGridSkips(deps: Deps, workspaceId: WorkspaceId, inp
       exclusion: input.exclusion ?? DEFAULT_RULES.exclusion,
     },
   );
-  return { ...plan, quote: quoteScanPoints(deps.config, plan.summary.scannablePoints, plan.summary.skippedPoints, input.queueMode) };
+  return { ...plan, quote: quoteScanPoints(plan.summary.scannablePoints, plan.summary.skippedPoints, input.queueMode) };
 }

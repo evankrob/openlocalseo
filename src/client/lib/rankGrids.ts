@@ -200,20 +200,14 @@ export function toggleSort(s: GridListState, key: SortKey): GridListState {
 
 // ---- small pieces of the page kept here so they are unit-tested ------------------------------
 
-/**
- * The confirm before "Run scan now". Hosted billing holds credits even with mock data, so the
- * "nothing is charged" note is for BYOK + mock only (same rule as `scanBreakdown`).
- */
+/** The confirm before "Run scan now". With mock data nothing is charged (same rule as `scanBreakdown`). */
 export function rescanConfirmText(o: {
   what: string;
   estimate: string;
-  billingMode: "byok" | "hosted";
   dataMode: "mock" | "live";
   alreadyScanning: number;
 }): string {
-  const charge = o.billingMode === "hosted"
-    ? " Credits are held now and settled at the real cost."
-    : o.dataMode === "mock" ? " Mock data: nothing is charged." : " Upper-bound DataForSEO estimate.";
+  const charge = o.dataMode === "mock" ? " Mock data: nothing is charged." : " Upper-bound DataForSEO estimate.";
   const skipped = o.alreadyScanning ? ` ${o.alreadyScanning} already scanning will be left alone.` : "";
   return `Run a new scan for ${o.what}? Estimated ${o.estimate}.${charge}${skipped}`;
 }

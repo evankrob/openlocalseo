@@ -30,7 +30,6 @@ export default defineConfig({
     stderr: process.env.E2E_SERVER_LOGS ? "pipe" : "ignore",
     env: {
       AUTH_MODE: "local_noauth",
-      BILLING_MODE: "byok",
       DATAFORSEO_MODE: "mock",
       // Fast, deterministic mock: tasks are ready after 1s and polled every second.
       MOCK_STANDARD_DELAY_SECONDS: "1",

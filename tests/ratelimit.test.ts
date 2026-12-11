@@ -4,13 +4,13 @@ import { DEFAULT_RATE_LIMITS, loadConfig } from "@/worker/config";
 import type { RateLimitBinding } from "@/worker/env";
 import { BindingRateLimiter, DbRateLimiter, activeBackend, buildRules, enforceRateLimit, type RateRule } from "@/worker/ratelimit";
 import { createHarness } from "./helpers/harness";
-import { business, client, mcpCall } from "./helpers/http";
+import { business, client, mcpCall, workspaceClient } from "./helpers/http";
 
 const rule: RateRule = { name: "test", limit: 3, windowSeconds: 60 };
 
 /** Harness with the D1/SQLite limiter driven by the virtual clock. */
-async function setup(env: Record<string, string> = {}, mode: "local_noauth" | "hosted" = "local_noauth") {
-  const h = await createHarness({ env: { AUTH_MODE: mode, ...env } });
+async function setup(env: Record<string, string> = {}) {
+  const h = await createHarness({ env: { AUTH_MODE: "local_noauth", ...env } });
   h.deps.rateLimiter = new DbRateLimiter(h.db, () => new Date(h.clock.now));
   return h;
 }
@@ -54,13 +54,13 @@ describe("DbRateLimiter (fixed window)", () => {
 });
 
 describe("BindingRateLimiter", () => {
-  const perMinute: RateRule = { ...rule, binding: "RL_AUTH" };
+  const perMinute: RateRule = { ...rule, binding: "RL_PUBLIC" };
 
   it("uses the Workers binding for a rule that has one, and never touches D1", async () => {
     const h = await setup();
     const keys: string[] = [];
     const binding: RateLimitBinding = { limit: async ({ key }) => (keys.push(key), { success: keys.length <= 1 }) };
-    const limiter = new BindingRateLimiter({ RL_AUTH: binding }, h.deps.rateLimiter!);
+    const limiter = new BindingRateLimiter({ RL_PUBLIC: binding }, h.deps.rateLimiter!);
     expect(await limiter.check(perMinute, "1.2.3.4")).toEqual({ ok: true });
     expect(await limiter.check(perMinute, "1.2.3.4")).toEqual({ ok: false, retryAfterSeconds: 60 });
     expect(keys).toEqual(["test:1.2.3.4", "test:1.2.3.4"]);
@@ -70,7 +70,7 @@ describe("BindingRateLimiter", () => {
 
   it("falls back to D1 without the binding, and for rules that have none (hourly)", async () => {
     const h = await setup();
-    const limiter = new BindingRateLimiter({ RL_AUTH: { limit: async () => ({ success: true }) } }, h.deps.rateLimiter!);
+    const limiter = new BindingRateLimiter({ RL_PUBLIC: { limit: async () => ({ success: true }) } }, h.deps.rateLimiter!);
     const hourly: RateRule = { name: "hourly", limit: 1, windowSeconds: 3600 };
     await limiter.check(hourly, "w");
     expect((await limiter.check(hourly, "w")).ok).toBe(false);
@@ -82,9 +82,9 @@ describe("BindingRateLimiter", () => {
   it("reports which backend is active", () => {
     const binding: RateLimitBinding = { limit: async () => ({ success: true }) };
     const rules = buildRules(DEFAULT_RATE_LIMITS);
-    expect(activeBackend({ RL_AUTH: binding }, rules.authMinute!)).toBe("binding");
-    expect(activeBackend({}, rules.authMinute!)).toBe("d1");
-    expect(activeBackend({ RL_AUTH: binding }, rules.authHour!)).toBe("d1");
+    expect(activeBackend({ RL_PUBLIC: binding }, rules.publicReport!)).toBe("binding");
+    expect(activeBackend({}, rules.publicReport!)).toBe("d1");
+    expect(activeBackend({ RL_PUBLIC: binding }, rules.scans!)).toBe("d1");
   });
 });
 
@@ -110,50 +110,15 @@ describe("enforceRateLimit and config", () => {
 
   it("has sane defaults, reads overrides, ignores junk and turns a rule off with 0", () => {
     expect(loadConfig({}).rateLimits).toEqual(DEFAULT_RATE_LIMITS);
-    expect(DEFAULT_RATE_LIMITS).toMatchObject({ authPerMin: 10, authPerHour: 30, publicReportPerMin: 60, scansPerHour: 30, apiKeyPerMin: 600 });
-    const config = loadConfig({ RATE_LIMIT_AUTH_PER_MIN: "5", RATE_LIMIT_SCANS_PER_HOUR: "abc", RATE_LIMIT_API_KEY_PER_MIN: "-1", RATE_LIMIT_AUTH_PER_HOUR: "0" });
-    expect(config.rateLimits).toMatchObject({ authPerMin: 5, scansPerHour: 30, apiKeyPerMin: 600, authPerHour: 0 });
-    expect(buildRules(config.rateLimits).authHour).toBeNull();
+    expect(DEFAULT_RATE_LIMITS).toMatchObject({ publicReportPerMin: 60, scansPerHour: 30, apiKeyPerMin: 600 });
+    const config = loadConfig({ RATE_LIMIT_PUBLIC_REPORT_PER_MIN: "5", RATE_LIMIT_API_KEY_PER_MIN: "abc", RATE_LIMIT_SCANS_PER_HOUR: "0" });
+    expect(config.rateLimits).toMatchObject({ publicReportPerMin: 5, apiKeyPerMin: 600, scansPerHour: 0 });
+    expect(loadConfig({ RATE_LIMIT_API_KEY_PER_MIN: "-1" }).rateLimits.apiKeyPerMin).toBe(600);
+    expect(buildRules(config.rateLimits).scans).toBeNull();
   });
 });
 
-const signupBody = (n: number) => ({ email: `u${n}@example.com`, password: "correct horse battery" });
-
 describe("HTTP: 429 shape and scoping", () => {
-  it("signup/login: per IP, 429 with Retry-After and the error body, other IPs unaffected, resets", async () => {
-    const h = await setup({ RATE_LIMIT_AUTH_PER_MIN: "2" }, "hosted");
-    const call = (ip: string, path: string, body: unknown) => client(h, {}, { "cf-connecting-ip": ip }).call("POST", path, body);
-    expect((await call("1.1.1.1", "/api/auth/signup", signupBody(1))).status).toBe(201);
-    expect((await call("1.1.1.1", "/api/auth/login", { email: "u1@example.com", password: "correct horse battery" })).status).toBe(200);
-
-    const blocked = await call("1.1.1.1", "/api/auth/signup", signupBody(2));
-    expect(blocked.status).toBe(429);
-    expect(blocked.json.error).toMatchObject({ code: "RATE_LIMITED" });
-    const retryAfter = Number(blocked.headers.get("retry-after"));
-    expect(retryAfter).toBeGreaterThanOrEqual(1);
-    expect(blocked.json.error.retryAfterSeconds).toBe(retryAfter);
-    // The login endpoint shares the IP's counter.
-    expect((await call("1.1.1.1", "/api/auth/login", { email: "u1@example.com", password: "correct horse battery" })).status).toBe(429);
-
-    expect((await call("2.2.2.2", "/api/auth/signup", signupBody(3))).status).toBe(201);
-    h.clock.now += retryAfter * 1000;
-    expect((await call("1.1.1.1", "/api/auth/signup", signupBody(4))).status).toBe(201);
-  });
-
-  it("login: per email across IPs (case-insensitive)", async () => {
-    const h = await setup({ RATE_LIMIT_LOGIN_EMAIL_PER_HOUR: "2" }, "hosted");
-    await client(h).call("POST", "/api/auth/signup", signupBody(1));
-    const login = (ip: string, email: string, password = "wrong wrong wrong") =>
-      client(h, {}, { "cf-connecting-ip": ip }).call("POST", "/api/auth/login", { email, password });
-    expect((await login("1.1.1.1", "u1@example.com")).status).toBe(401);
-    expect((await login("2.2.2.2", "U1@Example.com")).status).toBe(401);
-    const blocked = await login("3.3.3.3", "u1@example.com", "correct horse battery");
-    expect(blocked.status).toBe(429);
-    expect(Number(blocked.headers.get("retry-after"))).toBeGreaterThan(0);
-    // Another account is untouched.
-    expect((await login("3.3.3.3", "nobody@example.com")).status).toBe(401);
-  });
-
   it("public reports: per IP", async () => {
     const h = await setup({ RATE_LIMIT_PUBLIC_REPORT_PER_MIN: "2" });
     const get = (ip: string, path = "/api/public/reports/olseo_r_nope") => client(h, {}, { "cf-connecting-ip": ip }).call("GET", path);
@@ -166,11 +131,9 @@ describe("HTTP: 429 shape and scoping", () => {
   });
 
   it("scan creation: per workspace, covering manual scans and the GBP refresh; MCP run_scan too", async () => {
-    const h = await setup({ RATE_LIMIT_SCANS_PER_HOUR: "2" }, "hosted");
+    const h = await setup({ RATE_LIMIT_SCANS_PER_HOUR: "2" });
     const a = client(h);
-    const b = client(h);
-    await a.call("POST", "/api/auth/signup", signupBody(1));
-    await b.call("POST", "/api/auth/signup", signupBody(2));
+    const b = await workspaceClient(h);
     const biz = await a.call("POST", "/api/businesses", business);
     const tracker = await a.call("POST", "/api/trackers", { businessId: biz.json.id, keyword: "coffee shop", gridSize: 5 });
     const run = () => a.call("POST", `/api/trackers/${tracker.json.id}/scans`, {});

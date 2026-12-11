@@ -732,7 +732,7 @@ describe("webhook settings API", () => {
     for (const url of ["http://example.com/hook", "http://hooks.example.com:8788/x", "http://10.0.0.5/x", "http://192.168.1.2/x", "https://10.0.0.5/x", "ftp://localhost/x", "http://user:pw@localhost/x"]) {
       await expect(saveWebhookSettings(h.deps, ws, { url }, null), url).rejects.toBeInstanceOf(AppError);
     }
-    await setup({ env: { AUTH_MODE: "hosted" } });
+    await setup({ env: { AUTH_MODE: "cloudflare_access" } });
     await expect(saveWebhookSettings(h.deps, ws, { url: "http://localhost:8788/hook" }, null)).rejects.toThrow(/https/);
     await expect(saveWebhookSettings(h.deps, ws, { url: "https://localhost/hook" }, null)).rejects.toThrow(/public/);
   });

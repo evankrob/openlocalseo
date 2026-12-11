@@ -5,11 +5,26 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
+import { ZodError, z } from "zod";
 import { AppError } from "@/shared/errors";
-import { emptyGrid, setCell } from "@/shared/grid";
+import { emptyGrid, fromKm, setCell } from "@/shared/grid";
 import { asBusinessId, asTrackerId } from "@/shared/ids";
+import { businessInputSchema, trackerInputSchema } from "@/shared/schemas";
+import { BUSINESS_TYPES } from "@/shared/skip/plan";
 import { listAlerts } from "../alerts";
+import {
+  createBusiness,
+  createTracker,
+  findDuplicateBusiness,
+  findTrackerByKeyword,
+  getBusiness,
+  getTracker,
+  listBusinesses,
+  resolveBusinessInput,
+  updateTracker,
+} from "../catalog";
+import { nominatimGeocoder } from "../geocode";
+import { parsePlaceLink } from "./place-link";
 import type { AuthContext } from "../auth/accounts";
 import { getGbpOverview, listReviews } from "../gbp/queries";
 import { throttleScans } from "../ratelimit";
@@ -27,8 +42,15 @@ function ok(text: string, structuredContent: Record<string, unknown>): CallToolR
 }
 
 function fail(error: unknown): CallToolResult {
-  const message = error instanceof AppError ? `${error.code}: ${error.message}` : "Unexpected error";
-  if (!(error instanceof AppError)) console.error("mcp.tool-error", error);
+  // Zod errors come from re-checking input against the app's own request schemas
+  // (the same ones the REST API uses); report them like the API does.
+  const message =
+    error instanceof AppError
+      ? `${error.code}: ${error.message}`
+      : error instanceof ZodError
+        ? `VALIDATION_ERROR: ${error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ")}`
+        : "Unexpected error";
+  if (!(error instanceof AppError) && !(error instanceof ZodError)) console.error("mcp.tool-error", error);
   return { isError: true, content: [{ type: "text", text: message }] };
 }
 
@@ -41,6 +63,45 @@ const guard =
       return fail(error);
     }
   };
+
+type BusinessRow = Awaited<ReturnType<typeof getBusiness>>;
+type TrackerRow = Awaited<ReturnType<typeof getTracker>>;
+
+const businessView = (b: BusinessRow) => ({
+  businessId: b.id,
+  name: b.name,
+  placeId: b.placeId,
+  cid: b.cid,
+  address: b.address,
+  domain: b.domain,
+  category: b.category,
+  lat: b.lat,
+  lng: b.lng,
+  businessType: b.businessType,
+  gbpTracking: b.gbpTracking,
+  createdAt: b.createdAt,
+});
+
+const trackerView = (t: TrackerRow, baseUrl: string) => ({
+  trackerId: t.id,
+  businessId: t.businessId,
+  keyword: t.keyword,
+  grid: `${t.gridSize}x${t.gridSize}`,
+  gridSize: t.gridSize,
+  radius: { value: Math.round(fromKm(t.radiusKm, t.radiusUnit) * 1000) / 1000, unit: t.radiusUnit },
+  center: { lat: t.centerLat, lng: t.centerLng },
+  zoom: t.zoom,
+  searchType: t.searchType,
+  queueMode: t.queueMode,
+  device: t.device,
+  languageCode: t.languageCode,
+  depth: t.depth,
+  autoSkipWater: t.autoSkipWater,
+  schedule: { frequency: t.scheduleFrequency, day: t.scheduleDay, nextRunAt: t.nextRunAt },
+  autoScan: t.scheduleFrequency === "monthly",
+  createdAt: t.createdAt,
+  url: `${baseUrl}/trackers/${t.id}`,
+});
 
 export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
   const server = new McpServer({ name: "openlocalseo", version: "0.1.0" });
@@ -323,6 +384,165 @@ export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
           : "No reviews stored.",
         { ...page },
       );
+    }),
+  );
+
+  // ---- catalog writes: businesses and trackers --------------------------------
+  // Same code path as POST /api/businesses and POST /api/trackers (catalog.ts and
+  // the shared zod schemas), so a record made here is identical to one made in
+  // the web app. Only difference: retried calls return the existing record.
+
+  server.registerTool(
+    "list_businesses",
+    {
+      title: "List businesses",
+      description:
+        "List the businesses (locations) in this workspace, newest first, including ones with no tracker yet. Use the id with create_tracker or get_gbp_profile.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    guard(async () => {
+      const rows = (await listBusinesses(deps.db, ws)).map(businessView);
+      return ok(
+        rows.length ? rows.map((b) => `${b.businessId}: ${b.name}${b.address ? ` (${b.address})` : ""}`).join("\n") : "No businesses yet. Add one with create_business.",
+        { businesses: rows },
+      );
+    }),
+  );
+
+  server.registerTool(
+    "create_business",
+    {
+      title: "Create business",
+      description:
+        "Add a business (location) to track. Needs the name plus one of: a Google place ID (starts with ChIJ), a Google Maps link that contains one, or a street address. Coordinates are filled in automatically, exactly as in the web app: from the place ID via Google Business data (a few tenths of a cent per lookup), else by geocoding the address. If a business with the same place ID (or, without one, the same name and address) already exists, it is returned with created=false instead of adding a duplicate.",
+      inputSchema: {
+        name: z.string().describe("Business name as shown on Google."),
+        placeId: z.string().optional().describe("Google place ID, e.g. ChIJ..."),
+        mapsUrl: z
+          .string()
+          .max(2000)
+          .optional()
+          .describe("A Google Maps / Business Profile link containing the place ID (query_place_id=, place_id:, or a ChIJ... id) and/or cid=. Short links (maps.app.goo.gl) are not followed."),
+        address: z.string().optional().describe("Street address with city and state; geocoded when there is no place ID."),
+        lat: z.number().optional().describe("Only if you already know the exact coordinates; otherwise leave blank."),
+        lng: z.number().optional(),
+        domain: z.string().optional().describe("Website domain."),
+        category: z.string().optional().describe("Primary Google category."),
+        cid: z.string().optional().describe("Google CID, if known."),
+        businessType: z.enum(BUSINESS_TYPES).optional().describe("storefront (default) or service_area."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    guard(async (args: {
+      name: string;
+      placeId?: string;
+      mapsUrl?: string;
+      address?: string;
+      lat?: number;
+      lng?: number;
+      domain?: string;
+      category?: string;
+      cid?: string;
+      businessType?: (typeof BUSINESS_TYPES)[number];
+    }) => {
+      const { mapsUrl, ...rest } = args;
+      const link = mapsUrl ? parsePlaceLink(mapsUrl) : null;
+      if (link && !link.placeId && !link.cid) {
+        throw new AppError("VALIDATION_ERROR", "That link has no Google place ID or CID in it. Pass placeId or address instead (short maps.app.goo.gl links are not followed).");
+      }
+      if (link?.placeId && rest.placeId && link.placeId !== rest.placeId.trim()) {
+        throw new AppError("VALIDATION_ERROR", "placeId and the place ID in mapsUrl differ. Send one of them.");
+      }
+      const input = businessInputSchema.parse({ ...rest, placeId: rest.placeId ?? link?.placeId, cid: rest.cid ?? link?.cid });
+      const existing = await findDuplicateBusiness(deps.db, ws, input);
+      if (existing) {
+        return ok(`Business already exists: ${existing.id} ${existing.name}. Not created again.`, { created: false, business: businessView(existing) });
+      }
+      const resolved = await resolveBusinessInput(input, deps.provider, deps.geocode ?? nominatimGeocoder);
+      const business = await createBusiness(deps.db, ws, resolved);
+      return ok(`Created business ${business.id}: ${business.name} at ${business.lat.toFixed(5)}, ${business.lng.toFixed(5)}.`, {
+        created: true,
+        business: businessView(business),
+      });
+    }),
+  );
+
+  server.registerTool(
+    "create_tracker",
+    {
+      title: "Create tracker",
+      description:
+        "Add a keyword to track for a business (a rank-grid tracker). Only businessId and keyword are required; everything else defaults exactly like the web app: 7x7 grid, 5 km radius, centered on the business, zoom 15, Google Maps, standard queue, mobile, language en, depth 20, no schedule, skip open water. Creating a tracker spends nothing; scans are started separately with run_scan. If this business already has an active tracker with the same keyword (case-insensitive), that tracker is returned with created=false and its settings are left as they are.",
+      inputSchema: {
+        ...trackerInputSchema.shape,
+        businessId: z.string().min(1).describe("Business id from list_businesses or create_business."),
+        keyword: z.string().trim().min(1).max(120).describe("Search keyword, e.g. \"coffee shop\"."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    guard(async (args: Record<string, unknown>) => {
+      // Re-parse with the full API schema so its cross-field rules (radius cap) apply too.
+      const input = trackerInputSchema.parse(args);
+      const business = await getBusiness(deps.db, ws, asBusinessId(input.businessId));
+      const existing = await findTrackerByKeyword(deps.db, ws, asBusinessId(business.id), input.keyword);
+      if (existing) {
+        return ok(`Tracker already exists: ${existing.id} ${business.name} / "${existing.keyword}". Not created again.`, {
+          created: false,
+          tracker: trackerView(existing, baseUrl),
+        });
+      }
+      const tracker = await createTracker(deps.db, ws, input, deps.now?.() ?? new Date());
+      const view = trackerView(tracker, baseUrl);
+      return ok(`Created tracker ${tracker.id}: ${business.name} / "${tracker.keyword}" (${view.grid}, ${view.radius.value} ${view.radius.unit}, ${tracker.queueMode} queue). Use quote_scan, then run_scan.`, {
+        created: true,
+        tracker: view,
+      });
+    }),
+  );
+
+  server.registerTool(
+    "pause_tracker",
+    {
+      title: "Pause tracker",
+      description:
+        "Pause a tracker's automatic monthly scans (sets its schedule to none, the same as choosing \"No schedule\" in the web app). Its history is kept and it can still be scanned on demand with run_scan. Undo with resume_tracker. Pausing an already paused tracker changes nothing.",
+      inputSchema: { trackerId: z.string().describe("Tracker id from list_trackers.") },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    guard(async (args: { trackerId: string }) => {
+      const id = asTrackerId(args.trackerId);
+      const current = await getTracker(deps.db, ws, id);
+      const tracker =
+        current.scheduleFrequency === "none"
+          ? current
+          : await updateTracker(deps.db, ws, id, { schedule: { frequency: "none", day: current.scheduleDay } }, deps.now?.() ?? new Date());
+      return ok(`Tracker ${tracker.id} ("${tracker.keyword}") is paused: no automatic scans.`, { changed: tracker !== current, tracker: trackerView(tracker, baseUrl) });
+    }),
+  );
+
+  server.registerTool(
+    "resume_tracker",
+    {
+      title: "Resume tracker",
+      description:
+        "Turn a tracker's automatic monthly scan back on (the web app's \"Monthly\" schedule). Each scheduled scan spends credits like run_scan. day is the day of the month (1-28) and defaults to the tracker's saved day. A tracker that is already on that monthly schedule is left as it is.",
+      inputSchema: {
+        trackerId: z.string().describe("Tracker id from list_trackers."),
+        day: z.number().int().min(1).max(28).optional().describe("Day of the month to scan on; defaults to the tracker's saved day (1 unless changed)."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    guard(async (args: { trackerId: string; day?: number }) => {
+      const id = asTrackerId(args.trackerId);
+      const current = await getTracker(deps.db, ws, id);
+      const day = args.day ?? current.scheduleDay;
+      const unchanged = current.scheduleFrequency === "monthly" && current.scheduleDay === day;
+      const tracker = unchanged ? current : await updateTracker(deps.db, ws, id, { schedule: { frequency: "monthly", day } }, deps.now?.() ?? new Date());
+      return ok(`Tracker ${tracker.id} ("${tracker.keyword}") scans monthly on day ${tracker.scheduleDay}; next run ${tracker.nextRunAt}.`, {
+        changed: !unchanged,
+        tracker: trackerView(tracker, baseUrl),
+      });
     }),
   );
 

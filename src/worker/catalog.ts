@@ -202,3 +202,33 @@ export async function archiveTracker(db: Db, workspaceId: WorkspaceId, id: Track
     .set({ archivedAt: new Date().toISOString(), scheduleFrequency: "none", nextRunAt: null })
     .where(and(eq(trackers.id, id), eq(trackers.workspaceId, workspaceId)));
 }
+
+const sameText = (a: string | null | undefined, b: string | null | undefined) =>
+  (a ?? "").trim().toLowerCase() === (b ?? "").trim().toLowerCase();
+
+/**
+ * An active business in this workspace that is clearly the same listing as
+ * `input`: same Google place ID, or (with no place ID given) the same name and
+ * address. Used by MCP create_business so a retried call returns the first
+ * business instead of adding a second one (and paying for a second lookup).
+ */
+export async function findDuplicateBusiness(
+  db: Db,
+  workspaceId: WorkspaceId,
+  input: { name: string; placeId?: string | null; address?: string | null },
+) {
+  const rows = await listBusinesses(db, workspaceId);
+  if (input.placeId) return rows.find((b) => b.placeId === input.placeId) ?? null;
+  if (!input.address) return null;
+  return rows.find((b) => sameText(b.name, input.name) && sameText(b.address, input.address)) ?? null;
+}
+
+/** An active tracker for this business with the same keyword (trimmed, case-insensitive), oldest first. */
+export async function findTrackerByKeyword(db: Db, workspaceId: WorkspaceId, businessId: BusinessId, keyword: string) {
+  const rows = await db
+    .select()
+    .from(trackers)
+    .where(and(eq(trackers.workspaceId, workspaceId), eq(trackers.businessId, businessId), isNull(trackers.archivedAt)))
+    .orderBy(trackers.createdAt);
+  return rows.find((t) => sameText(t.keyword, keyword)) ?? null;
+}

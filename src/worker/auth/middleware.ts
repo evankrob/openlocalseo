@@ -35,7 +35,7 @@ export async function authenticate(c: Context, options: AuthOptions): Promise<Au
     if (!isLocal) {
       throw new AppError(
         "FORBIDDEN",
-        "AUTH_MODE=local_noauth is for local development only. Set AUTH_MODE=cloudflare_access before deploying.",
+        "AUTH_MODE=local_noauth is for local development only, so this copy is locked. To open it, put Cloudflare Access in front of it and set AUTH_MODE=cloudflare_access, TEAM_DOMAIN and POLICY_AUD in wrangler.jsonc (README: \"After a one-click deploy\").",
       );
     }
     return ensureSharedWorkspaceMember(db, "admin@localhost", "owner", config.adminEmails);

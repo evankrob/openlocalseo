@@ -6,6 +6,10 @@ An open-source **local SEO map-grid rank tracker**: see where a business shows u
 
 ![Heatmap](docs/screenshots/heatmap.png)
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/evankrob/openlocalseo)
+
+One click copies this repo into your GitHub, creates the database, storage and queues in your Cloudflare account, and deploys it. It starts on mock data and locked; see [After a one-click deploy](#after-a-one-click-deploy) to open it up.
+
 - **Grid builder**: business + keyword, 3x3 to 13x13 grid, radius in miles or km, fixed zoom, live cost estimate.
 - **Scans** through DataForSEO's Google Maps and Local Finder endpoints. The Standard queue is the default (cheapest); Priority and Live are options.
 - **Heatmap** on OpenStreetMap + Leaflet (no Google Maps API). Click any pin to see who ranks there.
@@ -119,7 +123,40 @@ See [`.env.example`](.env.example) for every variable.
 
 ## Self-hosting on Cloudflare
 
-This repo never deploys or creates resources on its own. To run your own copy, do these steps yourself with your own Cloudflare account (check current Cloudflare plan limits for Queues; jobs are chunked to stay under per-invocation subrequest limits):
+This repo never deploys or creates resources on its own: you run your own copy in your own Cloudflare account, either with the button or by hand. Check current Cloudflare plan limits for Queues; jobs are chunked to stay under per-invocation subrequest limits.
+
+### One-click deploy
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/evankrob/openlocalseo)
+
+The button copies this repo into a new GitHub repo of yours and connects it to [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/), so every push to it redeploys. On the setup page you name the Worker and its resources; Cloudflare then creates the D1 database, R2 bucket and the two queues, builds the app (`npm run build`), applies the database migrations and deploys (`npm run deploy`).
+
+The setup page also asks for:
+- `DATAFORSEO_API_KEY` (secret): base64 of `login:password` from [DataForSEO](https://app.dataforseo.com/api-access). No key yet? Enter `none`; it is only read in live mode.
+- `DATAFORSEO_MODE`: `mock` (default, free simulated results) or `live` (real calls, billed to your key).
+- `AUTH_MODE`: leave it on `local_noauth` for now (see below).
+
+#### After a one-click deploy
+
+The new copy starts **locked**: `local_noauth` only answers on `localhost`, so every page says "for local development only" instead of being open to the internet. To open it to your team:
+
+1. **Put Cloudflare Access in front of it.** Dashboard -> **Workers & Pages** -> your Worker -> **Settings** -> **Domains & Routes** -> `workers.dev` -> turn on Cloudflare Access, and choose who may sign in (or add a custom domain and protect it with an Access application).
+2. **Note two values** in Zero Trust: the Access application's **Application Audience (AUD) tag** (Access -> Applications -> your app), and your **team domain** (`https://<team>.cloudflareaccess.com`, under Zero Trust settings).
+3. **Edit `wrangler.jsonc` in your new repo** (top-level `"vars"`, not `env.production`), then commit. Workers Builds redeploys on the push:
+   ```jsonc
+   "vars": {
+     "AUTH_MODE": "cloudflare_access",
+     "DATAFORSEO_MODE": "mock",            // "live" once your key is in
+     "TEAM_DOMAIN": "https://<team>.cloudflareaccess.com",
+     "POLICY_AUD": "<application AUD tag>"
+   }
+   ```
+   Set these in the file, not in the dashboard: each build deploys the file's `vars` and replaces dashboard edits.
+4. Open the `workers.dev` URL, sign in through Access. The first person in becomes the workspace owner.
+
+To change the DataForSEO key later: Worker -> **Settings** -> **Variables and Secrets**, or `npx wrangler secret put DATAFORSEO_API_KEY`.
+
+### Manual deploy (wrangler)
 
 Keep the top level of `wrangler.jsonc` for local dev and put your deployed settings in an `env.production` block (copy the one in this repo's `wrangler.jsonc` and swap in your own ids and Access values).
 

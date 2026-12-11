@@ -21,8 +21,8 @@
   },
 
   // Placeholder ids: this file serves local dev (wrangler/miniflare keeps its
-  // state in .wrangler/). To deploy your own copy, create the resources and
-  // replace the ids - see README "Self-hosting on Cloudflare".
+  // state in .wrangler/). To deploy your own copy, create the resources and put
+  // their ids in env.production below - see README "Self-hosting on Cloudflare".
   "d1_databases": [
     {
       "binding": "DB",
@@ -66,8 +66,13 @@
   "triggers": { "crons": ["15 6 * * *"] },
 
   // Production (deployed 2026-10-16, behind Cloudflare Access).
-  // Deploy: npx wrangler deploy --env production
-  // Secret: DATAFORSEO_API_KEY (base64 of login:password) via wrangler secret put.
+  // Deploy (README "Self-hosting on Cloudflare"): the env is chosen at BUILD time.
+  //   CLOUDFLARE_ENV=production npm run build   (writes dist/openlocalseo/wrangler.json)
+  //   npx wrangler deploy                       (no --env: it uploads the dist build)
+  // A plain `npm run build` + `wrangler deploy --env production` ships the
+  // top-level local config above instead.
+  // Secret: DATAFORSEO_API_KEY (base64 of login:password) via
+  //   wrangler secret put DATAFORSEO_API_KEY --env production.
   "env": {
     "production": {
       "name": "openlocalseo",

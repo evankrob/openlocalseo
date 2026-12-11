@@ -72,7 +72,7 @@ export async function resolveBusinessInput(
   throw new AppError(
     "VALIDATION_ERROR",
     input.placeId
-      ? "We couldn't confirm that place ID on Google. Check it (it starts with ChIJ), or add the street address instead."
+      ? "We couldn't confirm that place ID on Google. Check it (it starts with ChIJ), or add the street address instead (for a service-area business with a hidden address, the town or ZIP it serves)."
       : "We couldn't find that address on the map. Try adding the city and state.",
   );
 }

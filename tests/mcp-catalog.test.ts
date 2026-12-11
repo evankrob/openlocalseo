@@ -83,6 +83,22 @@ describe("MCP catalog tools", () => {
     expect(dup.structuredContent.created).toBe(false);
   });
 
+  it("adds a service-area business with a hidden address from its place ID plus the town it serves", async () => {
+    const { h, aKey } = await twoWorkspaces();
+    const geocoded: string[] = [];
+    h.deps.geocode = async (a) => { geocoded.push(a); return { lat: 35.584, lng: -78.8, address: a }; };
+    // "unknown" makes the mock lookup return nothing, like a listing with no public location
+    const res = await call(h, aKey, "create_business", { name: "Raleigh Digital", placeId: "ChIJunknownSab1", address: "Fuquay-Varina, NC 27526", businessType: "service_area" });
+    expect(res.structuredContent).toMatchObject({
+      created: true,
+      business: { placeId: "ChIJunknownSab1", address: "Fuquay-Varina, NC 27526", lat: 35.584, lng: -78.8, businessType: "service_area" },
+    });
+    expect(geocoded).toEqual(["Fuquay-Varina, NC 27526"]);
+    // without the town it explains what to add
+    const bare = await call(h, aKey, "create_business", { name: "Other SAB", placeId: "ChIJunknownSab2" });
+    expect(bare.content[0]?.text).toMatch(/town or ZIP it serves/);
+  });
+
   it("rejects bad business input with the app's validation messages", async () => {
     const { h, aKey } = await twoWorkspaces();
     h.deps.geocode = async () => null;

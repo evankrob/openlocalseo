@@ -424,7 +424,10 @@ export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
           .max(2000)
           .optional()
           .describe("A Google Maps / Business Profile link containing the place ID (query_place_id=, place_id:, or a ChIJ... id) and/or cid=. Short links (maps.app.goo.gl) are not followed."),
-        address: z.string().optional().describe("Street address with city and state; geocoded when there is no place ID."),
+        address: z
+          .string()
+          .optional()
+          .describe("Street address with city and state; geocoded when there is no place ID or Google has no location for it. For a service-area business with a hidden address, give the town or ZIP it serves (e.g. \"Fuquay-Varina, NC 27526\") together with its placeId and businessType service_area."),
         lat: z.number().optional().describe("Only if you already know the exact coordinates; otherwise leave blank."),
         lng: z.number().optional(),
         domain: z.string().optional().describe("Website domain."),

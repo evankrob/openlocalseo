@@ -14,7 +14,7 @@ An open-source **local SEO map-grid rank tracker**: see where a business shows u
 - **Rank-drop alerts**: each finished scan is compared with the previous one; a meaningful drop raises an alert in the app, over MCP, and optionally to a Slack-compatible webhook.
 - **Scan webhook**: a signed (HMAC-SHA256) `scan.completed` JSON event to your endpoint whenever a scan finishes, with retries and a delivery log. See [Scan webhook](#scan-webhook).
 - **Google Business Profile tracking** (opt-in): rating, review count, review velocity, new reviews with owner-reply status and profile health, snapshotted monthly or on demand. See [Profile & review tracking](#profile--review-tracking).
-- **MCP server** (`run_scan`, `list_scans`, `get_scan`, `list_trackers`, `list_alerts`, `get_gbp_profile`, `list_reviews`) for AI assistants.
+- **MCP server** (`run_scan`, `list_scans`, `get_scan`, `list_trackers`, `list_alerts`, `get_gbp_profile`, `list_reviews`, plus `list_businesses`, `create_business`, `create_tracker`, `pause_tracker`, `resume_tracker`) for AI assistants.
 - **Bring your own key** (you pay DataForSEO directly) or **hosted cost-plus billing** (credits, DataForSEO cost + 28%). Per-call cost is recorded either way.
 
 > **Safe by default.** Out of the box the app uses a **mock DataForSEO provider** with realistic fixtures: no API key, no network calls, no cost. Real scanning is an explicit opt-in (`DATAFORSEO_MODE=live`).
@@ -169,6 +169,10 @@ claude mcp add --transport http openlocalseo http://localhost:5173/mcp \
 | `list_alerts` | rank-drop, rating-drop and negative-review alerts with before/after metrics, unread first |
 | `get_gbp_profile` | latest Google Business Profile snapshot of a business (rating, reviews, velocity, unanswered, health) and its history; read-only |
 | `list_reviews` | stored Google reviews of a business, newest first, optionally unanswered only; read-only |
+| `list_businesses` | businesses in the workspace (including ones with no tracker yet); read-only |
+| `create_business` | adds a business from its name plus a place ID, a Google Maps link containing one, or an address; coordinates are filled in like the web app (place ID lookup via DataForSEO, else geocoding). A retry with the same place ID (or same name + address) returns the existing business (`created: false`) |
+| `create_tracker` | adds a keyword grid for a business with the web app's defaults (7x7, 5 km, zoom 15, Maps, standard queue, mobile, `en`, depth 20, no schedule, skip water); spends nothing. Same business + same keyword (case-insensitive) returns the existing tracker (`created: false`) |
+| `pause_tracker` / `resume_tracker` | turns a tracker's monthly schedule off / back on (`day` 1-28, default the saved day). A paused tracker can still be scanned with `run_scan` |
 
 ## Competitor overlay
 

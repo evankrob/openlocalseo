@@ -5,6 +5,7 @@ import { useParams } from "react-router-dom";
 import { ApiError, get } from "../lib/api";
 import { fmtDate } from "../lib/format";
 import type { CompetitorSummary, PointResults, ScanMetrics, SkipReason } from "../lib/types";
+import { DemoBadge, DemoNotice } from "../components/Demo";
 import { ScanView } from "../components/ScanView";
 import { TrendCharts } from "../components/TrendCharts";
 import { Button, Card, EmptyState, LoadError, Select, Spinner } from "../components/ui";
@@ -13,7 +14,7 @@ type Report = {
   branding: { brandName: string | null; logoUrl: string | null; primaryColor: string | null; footerText: string | null; contactUrl: string | null; hideAttribution: boolean };
   label: string | null;
   showCompetitors: boolean;
-  business: { name: string; address: string | null };
+  business: { name: string; address: string | null; isDemo: boolean };
   keyword: string;
   history: Array<{ id: string; createdAt: string; arp: number | null; atrp: number | null; solv: number | null }>;
   scan: null | {
@@ -39,7 +40,7 @@ export function PublicReport() {
     placeholderData: keepPreviousData,
   });
   // The title is what the client sees on the browser tab, and the file name of the saved PDF.
-  const title = q.data ? `Local rank report: ${q.data.business.name}${q.data.branding.brandName ? ` | ${q.data.branding.brandName}` : ""}` : null;
+  const title = q.data ? `${q.data.business.isDemo ? "Demo data: " : ""}Local rank report: ${q.data.business.name}${q.data.branding.brandName ? ` | ${q.data.branding.brandName}` : ""}` : null;
   useEffect(() => {
     if (!title) return;
     const before = document.title;
@@ -65,8 +66,9 @@ export function PublicReport() {
           </div>
           <Button variant="outline" className="no-print" onClick={() => window.print()}>Print / save as PDF</Button>
         </header>
+        {r.business.isDemo && <DemoNotice>This business and every ranking in this report are made up, to show what a report looks like.</DemoNotice>}
         <div className="[overflow-wrap:anywhere]">
-          <h1 className="text-xl md:text-2xl font-semibold tracking-tight">Local rank report: {r.business.name}</h1>
+          <h1 className="text-xl md:text-2xl font-semibold tracking-tight">Local rank report: {r.business.name}{r.business.isDemo && <> <DemoBadge className="align-middle" /></>}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Keyword &ldquo;{r.keyword}&rdquo; &middot; {r.scan ? `scan from ${fmtDate(r.scan.createdAt)}` : "no completed scan yet"}
             {r.business.address ? ` · ${r.business.address}` : ""}
@@ -89,6 +91,7 @@ export function PublicReport() {
           Each pin is a search as if a customer were standing at that spot, on a {r.scan?.searchType === "local_finder" ? "Google Local Finder" : "Google Maps"} results list at a fixed zoom. Rank 1 is the top result. Results can differ from what an individual sees because of personalization.
         </p>
         <footer className="space-y-1 border-t border-border pt-4 text-sm text-muted-foreground">
+          {r.business.isDemo && <p><strong>Demo report.</strong> All names and rankings above are made up.</p>}
           {r.branding.footerText && <p>{r.branding.footerText}</p>}
           {r.branding.contactUrl && <p><a className="underline" href={r.branding.contactUrl} target="_blank" rel="noreferrer noopener">Contact {r.branding.brandName ?? "us"}</a></p>}
           {!r.branding.hideAttribution && <p className="text-xs">Powered by OpenLocalSEO &middot; Map data &copy; OpenStreetMap contributors</p>}

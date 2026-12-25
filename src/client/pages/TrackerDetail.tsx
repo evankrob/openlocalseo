@@ -8,6 +8,7 @@ import { cn } from "../lib/cn";
 import { chargeLabel, endOfLocalDay, fmtDateTime, fmtDateUtc, fmtNum, fmtPct, fmtRadius, fmtUsd, scanBreakdown } from "../lib/format";
 import type { Me, PointResults, ScanDetail, ScanListItem, ScanQuote, ScanViewData, ServiceAreaOverview, SkipPreview, TrackerSummary } from "../lib/types";
 import { CompareView } from "../components/CompareView";
+import { DemoBadge, DemoNotice } from "../components/Demo";
 import { GridPreview } from "../components/GridPreview";
 import { ScanView, OtherListingsNote } from "../components/ScanView";
 import { TrendCharts } from "../components/TrendCharts";
@@ -96,7 +97,7 @@ export function TrackerDetail() {
   const quote = useQuery({
     queryKey: ["tracker", id, "skip-plan"],
     queryFn: () => get<SkipPreview>(`/trackers/${id}/skip-plan`),
-    enabled: gridSize !== undefined && queueMode !== undefined,
+    enabled: gridSize !== undefined && queueMode !== undefined && !tracker.data?.business.isDemo,
     staleTime: 60_000,
     select: (plan): ScanQuote => plan.quote,
   });
@@ -110,15 +111,16 @@ export function TrackerDetail() {
   if (tracker.isLoading) return <Spinner />;
   if (!tracker.data) return <ErrorNote error={tracker.error ?? new Error("Tracker not found")} />;
   const t = tracker.data;
+  const demo = t.business.isDemo;
   const q = quote.data;
   const balance = usage.data?.credits?.balance ?? null;
 
   return (
     <>
       <PageHeader
-        title={<>{t.business.name} <span className="font-normal text-muted-foreground">&ldquo;{t.keyword}&rdquo;</span></>}
+        title={<>{t.business.name} <span className="font-normal text-muted-foreground">&ldquo;{t.keyword}&rdquo;</span>{demo && <> <DemoBadge className="align-middle" /></>}</>}
         description={`${t.gridSize}x${t.gridSize} grid, ${fmtRadius(t.radiusKm, t.radiusUnit)} radius, ${t.searchType === "maps" ? "Google Maps" : "Local Finder"}, ${t.queueMode} queue`}
-        actions={
+        actions={demo ? undefined :
           <div className="flex w-full flex-col gap-1.5 sm:w-auto sm:items-end" data-testid="run-scan">
             <Button className="max-w-full whitespace-normal" disabled={!!active || run.isPending || !q} onClick={() => q && run.mutate(q.chargedUsd)}>
               {active ? "Scan running" : q ? `Run scan now · ${chargeLabel(q, me.config.billingMode)}` : "Run scan now"}
@@ -131,6 +133,7 @@ export function TrackerDetail() {
           </div>
         }
       />
+      {demo && <DemoNotice>This business and its rankings are made up, so nothing here can be scanned, scheduled or changed.</DemoNotice>}
       {scanError && scans.data?.length === 0 && !run.isSuccess && !run.error && (
         <Card role="alert" className="border-destructive/40 px-5 py-3 text-sm"><strong>Your grid is saved, but its first scan did not start.</strong> {scanError} Use &ldquo;Run scan now&rdquo; to try again; there is no need to create the grid again.</Card>
       )}
@@ -141,7 +144,7 @@ export function TrackerDetail() {
       )}
 
       <div className="no-print flex flex-wrap gap-x-1 border-b border-border" role="tablist" aria-label="Grid views">
-        {([["latest", "Latest scan"], ["history", "History & trends"], ["compare", "Compare"], ["points", "Grid points"], ["share", "Client report"], ["settings", "Schedule"]] as const).map(([key, label]) => (
+        {([["latest", "Latest scan"], ["history", "History & trends"], ["compare", "Compare"], ["points", "Grid points"], ["share", "Client report"], ["settings", "Schedule"]] as const).filter(([key]) => !demo || (key !== "points" && key !== "settings")).map(([key, label]) => (
           <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)} className={cn("-mb-px shrink-0 whitespace-nowrap border-b-2 px-3 py-3 text-sm md:px-4 md:py-2", tab === key ? "border-primary font-medium" : "border-transparent text-muted-foreground hover:text-foreground")}>{label}</button>
         ))}
       </div>

@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { get } from "../lib/api";
 import { fmtDate, fmtDateUtc, fmtNum, fmtPct } from "../lib/format";
 import type { TrackerSummary } from "../lib/types";
+import { DemoBadge, DemoBanner, LoadDemoButton } from "../components/Demo";
 import { Badge, ButtonLink, Card, EmptyState, LoadError, Spinner } from "../components/ui";
 import { useAlerts } from "./Alerts";
 import { PageHeader } from "./shell";
@@ -24,6 +25,7 @@ export function Dashboard() {
         description="Where each client ranks in Google Maps, point by point across their service area."
         actions={<ButtonLink to="/trackers/new">New grid scan</ButtonLink>}
       />
+      <DemoBanner />
       {unread > 0 && (
         <Link to="/alerts" className="block rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm hover:bg-destructive/15">
           <Badge tone="danger" className="mr-2">{unread}</Badge>
@@ -36,6 +38,7 @@ export function Dashboard() {
         <Card>
           <EmptyState title="No grid scans yet">
             <Link className="text-primary underline" to="/businesses">Add a business</Link>, then build a grid for a keyword.
+            <LoadDemoButton />
           </EmptyState>
         </Card>
       )}
@@ -51,7 +54,7 @@ export function Dashboard() {
                     <div className="truncate font-semibold">{t.business.name}</div>
                     <div className="truncate text-sm text-muted-foreground">&ldquo;{t.keyword}&rdquo; &middot; {t.gridSize}x{t.gridSize}</div>
                   </div>
-                  {active ? <Badge tone="info" className="shrink-0">Scanning</Badge> : t.latestScan?.status === "failed" ? <Badge tone="danger" className="shrink-0">Last scan failed</Badge> : null}
+                  {t.business.isDemo ? <DemoBadge className="shrink-0" /> : active ? <Badge tone="info" className="shrink-0">Scanning</Badge> : t.latestScan?.status === "failed" ? <Badge tone="danger" className="shrink-0">Last scan failed</Badge> : null}
                 </div>
                 {done ? (
                   <div className="grid grid-cols-3 gap-2 text-sm">
@@ -64,7 +67,7 @@ export function Dashboard() {
                 )}
                 <div className="flex justify-between text-xs text-muted-foreground">
                   <span>{done ? `Scanned ${fmtDate(done.createdAt)}` : ""}</span>
-                  <span>{t.scheduleFrequency === "monthly" && t.nextRunAt ? `Next scan ${fmtDateUtc(t.nextRunAt)}` : "Not scheduled"}</span>
+                  <span>{t.scheduleFrequency === "monthly" && t.nextRunAt ? `Next scan ${fmtDateUtc(t.nextRunAt)}` : t.business.isDemo ? "Made up" : "Not scheduled"}</span>
                 </div>
               </Card>
             </Link>

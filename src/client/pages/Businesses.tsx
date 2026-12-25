@@ -2,10 +2,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { del, get, post } from "../lib/api";
+import { DemoBadge, DemoBanner, LoadDemoButton } from "../components/Demo";
 import { Button, ButtonLink, Card, CardHeader, EmptyState, ErrorNote, LoadError, Spinner, Field, Input, Select, Table, Td, Th } from "../components/ui";
 import { PageHeader } from "./shell";
 
-type Business = { id: string; name: string; businessType: "storefront" | "service_area"; placeId: string | null; domain: string | null; address: string | null; category: string | null; lat: number; lng: number };
+type Business = { id: string; name: string; businessType: "storefront" | "service_area"; placeId: string | null; domain: string | null; address: string | null; category: string | null; lat: number; lng: number; isDemo: boolean };
 type Geo = { display_name: string; lat: string; lon: string };
 
 export function Businesses() {
@@ -73,6 +74,7 @@ export function Businesses() {
   return (
     <>
       <PageHeader title="Businesses" description="The locations whose rankings you track. Add the Google place ID if you have it for exact matching; otherwise the domain, then the name, is used." />
+      <DemoBanner />
       <Card>
         <CardHeader title="Add a business" />
         <form
@@ -133,21 +135,21 @@ export function Businesses() {
         {list.isLoading ? <div className="p-5"><Spinner /></div> : !list.data ? (
           <div className="p-4"><LoadError what="your businesses" error={list.error} onRetry={() => list.refetch()} /></div>
         ) : list.data.length === 0 ? (
-          <EmptyState title="No businesses yet">Add your first one above. You need its name and either an address or a Google place ID.</EmptyState>
+          <EmptyState title="No businesses yet">Add your first one above. You need its name and either an address or a Google place ID.<LoadDemoButton /></EmptyState>
         ) : (
           <Table stack>
             <thead><tr><Th>Name</Th><Th>Type</Th><Th>Match on</Th><Th>Location</Th><Th /></tr></thead>
             <tbody>
               {list.data.map((b) => (
                 <tr key={b.id}>
-                  <Td><Link to={`/businesses/${b.id}`} className="font-medium hover:underline">{b.name}</Link><div className="text-xs text-muted-foreground">{b.address}</div></Td>
+                  <Td><Link to={`/businesses/${b.id}`} className="font-medium hover:underline">{b.name}</Link>{b.isDemo && <DemoBadge className="ml-2" />}<div className="text-xs text-muted-foreground">{b.address}</div></Td>
                   <Td label="Type" className="text-xs">{b.businessType === "service_area" ? "Service area" : "Storefront"}</Td>
                   <Td label="Match on" className="text-xs">{b.placeId ? "Place ID" : b.domain ? `Domain: ${b.domain}` : "Name"}</Td>
                   <Td label="Location" className="text-xs tabular-nums">{b.lat.toFixed(4)}, {b.lng.toFixed(4)}</Td>
                   <Td><div className="flex flex-wrap gap-2 md:justify-end">
-                    <ButtonLink to={`/businesses/${b.id}`} size="sm" variant="outline">Profile &amp; reviews</ButtonLink>
-                    <ButtonLink to={`/trackers/new?business=${b.id}`} size="sm" variant="outline">New grid</ButtonLink>
-                    <Button size="sm" variant="ghost" onClick={() => { if (confirm(`Remove ${b.name} and its trackers? Scan history is kept but hidden.`)) remove.mutate(b.id); }}>Remove</Button></div>
+                    <ButtonLink to={`/businesses/${b.id}`} size="sm" variant="outline">{b.isDemo ? "View" : <>Profile &amp; reviews</>}</ButtonLink>
+                    {!b.isDemo && <><ButtonLink to={`/trackers/new?business=${b.id}`} size="sm" variant="outline">New grid</ButtonLink>
+                    <Button size="sm" variant="ghost" onClick={() => { if (confirm(`Remove ${b.name} and its trackers? Scan history is kept but hidden.`)) remove.mutate(b.id); }}>Remove</Button></>}</div>
                   </Td>
                 </tr>
               ))}

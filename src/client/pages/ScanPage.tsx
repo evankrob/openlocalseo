@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { get } from "../lib/api";
 import { fmtDateTime, fmtUsd } from "../lib/format";
 import type { ScanDetail } from "../lib/types";
+import { DemoBadge, DemoNotice } from "../components/Demo";
 import { ScanView, OtherListingsNote } from "../components/ScanView";
 import { Badge, ErrorNote, Spinner } from "../components/ui";
 import { statusTone } from "./Dashboard";
@@ -22,9 +23,10 @@ export function ScanPage() {
   return (
     <>
       <PageHeader
-        title={<>{business.name} <span className="font-normal text-muted-foreground">&ldquo;{scan.keyword}&rdquo;</span></>}
+        title={<>{business.name} <span className="font-normal text-muted-foreground">&ldquo;{scan.keyword}&rdquo;</span>{business.isDemo && <> <DemoBadge className="align-middle" /></>}</>}
         description={<>Scan from {fmtDateTime(scan.createdAt)} &middot; <Badge tone={statusTone(scan.status)}>{scan.status}</Badge> &middot; {scan.queueMode} queue &middot; cost {fmtUsd(scan.costUsd)} &middot; <Link className="underline" to={`/trackers/${scan.trackerId}`}>tracker</Link></>}
       />
+      {business.isDemo && <DemoNotice>This business and its rankings are made up, so nothing here can be scanned, scheduled or changed.</DemoNotice>}
       {scan.error && <ErrorNote error={new Error(scan.error)} />}
       {scan.status === "completed" || q.data.points.some((p) => p.status === "completed") ? (
         <>

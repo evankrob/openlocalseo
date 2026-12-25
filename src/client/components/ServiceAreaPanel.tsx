@@ -112,7 +112,7 @@ export function ServiceAreaPanel({ businessId }: { businessId: string }) {
               {!o.status.applied && <p className="mt-1 text-xs text-muted-foreground">{o.boundarySource}</p>}
             </div>
             <form
-              className="grid gap-3 md:grid-cols-[1fr_140px]"
+              className="grid grid-cols-1 gap-3 md:grid-cols-[1fr_140px]"
               onSubmit={(e) => { e.preventDefault(); if (name.trim()) save.mutate([...current, { name: name.trim(), kind, ...(shape ? { polygon: shape } : {}) }]); }}
             >
               <Field label="City, ZIP or county"><Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Cary, NC" /></Field>

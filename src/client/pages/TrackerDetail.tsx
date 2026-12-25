@@ -219,7 +219,7 @@ function GridPoints({ tracker, onSaved }: { tracker: TrackerSummary; onSaved: ()
   };
 
   return (
-    <div className="grid gap-4 lg:grid-cols-[1fr_380px]">
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_380px]">
       <Card className="self-start p-3">
         <GridPreview
           className="h-[480px] w-full overflow-hidden rounded-xl border border-border"
@@ -321,7 +321,7 @@ function Share({ trackerId, admin }: { trackerId: string; admin: boolean }) {
     <div className="space-y-4">
       <Card>
         <CardHeader title="Create a client report link" description="A read-only page with your branding (set it under Settings). Anyone with the link can view it; revoke it any time." />
-        <form className="grid gap-4 p-5 md:grid-cols-3" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
+        <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-3" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
           <Field label="Label"><Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Acme Dental - monthly" /></Field>
           <Field label="Expires (optional)"><Input type="date" value={expiry} onChange={(e) => setExpiry(e.target.value)} /></Field>
           <Field label="Include"><label className="flex items-center gap-2 pt-2 text-sm"><input type="checkbox" checked={competitors} onChange={(e) => setCompetitors(e.target.checked)} /> Competitor view</label></Field>
@@ -369,7 +369,7 @@ function Schedule({ tracker, onSaved, onArchived, hosted, admin }: { tracker: Tr
   return (
     <Card>
       <CardHeader title="Schedule" description="Monthly scans run from a daily Cron on the chosen day. Standard queue is the cheapest and fine for scheduled runs." />
-      <form className="grid gap-4 p-5 md:grid-cols-3" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+      <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-3" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
         <Field label="Monthly scan"><label className="flex items-center gap-2 pt-2 text-sm"><input type="checkbox" checked={monthly} onChange={(e) => setMonthly(e.target.checked)} /> Enabled</label></Field>
         <Field label="Day of month"><Select disabled={!monthly} value={day} onChange={(e) => setDay(Number(e.target.value))}>{Array.from({ length: 28 }, (_, i) => i + 1).map((d) => <option key={d}>{d}</option>)}</Select></Field>
         <Field label="Queue"><Select value={queue} onChange={(e) => setQueue(e.target.value as typeof queue)}><option value="standard">Standard</option><option value="priority">Priority</option><option value="live">Live</option></Select></Field>

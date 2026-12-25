@@ -40,7 +40,7 @@ export function Dashboard() {
           </EmptyState>
         </Card>
       )}
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         {q.data?.map((t) => {
           const done = t.lastCompleted;
           const active = t.latestScan && !["completed", "failed"].includes(t.latestScan.status);

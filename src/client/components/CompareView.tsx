@@ -99,7 +99,7 @@ export function CompareView({ scans }: { scans: ScanListItem[] }) {
         <>
           <Summary before={a} after={b} changes={changes} />
           {view === "side" ? (
-            <div className="grid gap-4 md:grid-cols-2" data-testid="compare-side">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2" data-testid="compare-side">
               {([["Before", a], ["After", b]] as const).map(([label, data]) => (
                 <Card key={label} className="space-y-2 p-3">
                   <div className="px-1 text-sm"><span className="font-medium">{label}</span> <span className="text-muted-foreground">{fmtDateTime(data.scan.createdAt)}</span></div>

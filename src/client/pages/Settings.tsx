@@ -55,7 +55,7 @@ function AlertSettingsCard() {
   return (
     <Card>
       <CardHeader title="Rank-drop alerts" description="After each scan, compare with the previous scan of the same tracker (same grid, radius, zoom, search type and keyword) and flag a meaningful drop." />
-      <form className="grid gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+      <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
         <label className="flex items-center gap-2 text-sm md:col-span-2"><input type="checkbox" checked={f.enabled} onChange={(e) => set("enabled", e.target.checked)} /> Alerts on</label>
         {THRESHOLDS.map(({ key, label, hint, max }) => (
           <Field key={key} label={label} hint={hint}>
@@ -122,7 +122,7 @@ function BrandingCard() {
   return (
     <Card>
       <CardHeader title="Client report branding" description="Shown on shared report links: your name, logo and colour instead of ours." />
-      <form className="grid gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+      <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
         <Field label="Brand name"><Input value={f.brandName ?? ""} onChange={(e) => set("brandName", e.target.value)} placeholder="Your agency" /></Field>
         <Field label="Accent colour" hint="Hex, e.g. #0f766e"><div className="flex gap-2"><Input value={f.primaryColor ?? ""} onChange={(e) => set("primaryColor", e.target.value)} placeholder="#0f766e" /><input type="color" aria-label="Pick colour" className="h-9 w-12 rounded border border-input" value={/^#[0-9a-f]{6}$/i.test(f.primaryColor ?? "") ? f.primaryColor! : "#1f6feb"} onChange={(e) => set("primaryColor", e.target.value)} /></div></Field>
         <Field label="Logo URL" hint="Public https image."><Input value={f.logoUrl ?? ""} onChange={(e) => set("logoUrl", e.target.value)} placeholder="https://..." /></Field>

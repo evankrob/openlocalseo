@@ -43,11 +43,11 @@
   --secondary: oklch(97% 0 0);
   --secondary-foreground: oklch(20% 0 0);
   --muted: oklch(97% 0 0);
-  --muted-foreground: oklch(20% 0 0 / 60%);
+  --muted-foreground: oklch(20% 0 0 / 68%);
   --accent: oklch(97% 0 0);
   --accent-foreground: oklch(20% 0 0);
-  --destructive: oklch(55% 0.2 25);
-  --success: oklch(55% 0.16 145);
+  --destructive: oklch(50% 0.19 25);
+  --success: oklch(44% 0.13 145);
   --warning: oklch(80% 0.15 80);
   --border: oklch(92% 0 0);
   --input: oklch(82% 0 0);
@@ -72,14 +72,18 @@
   --grid-line: oklch(56% 0.01 255 / 0.28);
 }
 
-@media (prefers-color-scheme: dark) {
+/* Screen only: a report printed from a phone in dark mode must still come out dark-on-white. */
+@media screen and (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --background: oklch(18% 0 0);
     --foreground: oklch(92% 0 0);
     --card: oklch(23% 0 0);
     --card-foreground: oklch(92% 0 0);
-    --primary: oklch(66% 0.12 262);
+    --primary: oklch(70% 0.12 262);
+    --primary-foreground: oklch(18% 0 0);
+    --destructive: oklch(70% 0.17 25);
+    --success: oklch(76% 0.15 145);
     --secondary: oklch(28% 0 0);
     --secondary-foreground: oklch(92% 0 0);
     --muted: oklch(26% 0 0);
@@ -157,6 +161,8 @@ body,
   pointer-events: none;
 }
 .rank-pin[data-selected="true"] { outline: 3px solid var(--foreground); outline-offset: 1px; }
+[role="button"]:focus-visible { outline: none; }
+[role="button"]:focus-visible > .rank-pin, [role="button"]:focus-visible > .plan-pin { outline: 3px solid var(--ring); outline-offset: 2px; }
 .rank-pin.small { width: 22px; height: 22px; font-size: 10px; }
 /* Grid-planning pins (new grid builder, tracker "Grid points" tab). */
 .plan-pin { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 9999px; border: 2px solid #104281; background: #5598e7; position: relative; cursor: pointer; font: 700 11px/1 system-ui, sans-serif; color: #fff; }
@@ -168,8 +174,25 @@ body,
 
 .leaflet-container { font-family: inherit; }
 
+@media (max-width: 767px) {
+  .leaflet-container .leaflet-bar a { width: 40px; height: 40px; line-height: 40px; }
+  /* Tables that become one block per row on phones (Table `stack`). */
+  .stack-table thead { display: none; }
+  .stack-table, .stack-table tbody { display: block; }
+  .stack-table tr { display: block; padding: 12px 20px; border-bottom: 1px solid var(--border); }
+  .stack-table tr:last-child { border-bottom: 0; }
+  .stack-table td { display: block; padding: 4px 0; border: 0; text-align: left; white-space: normal; }
+  .stack-table td:empty { display: none; }
+  .stack-table td[data-label] { display: flex; justify-content: space-between; gap: 16px; }
+  .stack-table td[data-label]::before { content: attr(data-label); flex: none; font-size: 0.75rem; line-height: 1.25rem; color: var(--muted-foreground); }
+}
+
 @media print {
   .no-print { display: none !important; }
   html, body, #root { height: auto; background: white; }
   .print-break { break-inside: avoid; }
+  /* Browsers drop background colours by default, and here the colours are the report. */
+  .rank-pin, .legend-swatch, .business-marker, .print-colors { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  .rank-map { margin-inline: auto; }
+  .rank-map .leaflet-control-zoom { display: none; }
 }

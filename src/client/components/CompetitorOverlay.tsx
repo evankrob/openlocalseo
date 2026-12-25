@@ -194,7 +194,7 @@ function Metric({ label, value, hint }: { label: string; value: string; hint: st
 function CompetitorRow({ c, active, onSelect, canEdit, busy, onChoose }: { c: OverlayCompetitor; active: boolean; onSelect: () => void; canEdit: boolean; busy: boolean; onChoose: (status: Choice) => void }) {
   return (
     <div className={cn("rounded-lg border px-3 py-2 text-sm", active ? "border-primary bg-primary/5" : "border-border")}>
-      <button type="button" role="radio" aria-checked={active} onClick={onSelect} className="block w-full cursor-pointer text-left">
+      <button type="button" role="radio" aria-checked={active} onClick={onSelect} className="block min-h-11 w-full cursor-pointer text-left md:min-h-0">
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="font-medium">{c.name}</span>
           {c.source === "pinned" && <Badge tone="info">Pinned</Badge>}

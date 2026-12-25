@@ -281,7 +281,7 @@ function GridPoints({ tracker, onSaved }: { tracker: TrackerSummary; onSaved: ()
               ) : null}
             </div>
             <div>
-              <label className="flex items-center gap-2 font-medium"><input type="checkbox" checked={exclusion.enabled} onChange={(e) => setExclusion((x) => ({ ...x, enabled: e.target.checked }))} /> Exclude an area I draw (off by default)</label>
+              <label className="flex min-h-11 items-center gap-2 font-medium md:min-h-0"><input type="checkbox" checked={exclusion.enabled} onChange={(e) => setExclusion((x) => ({ ...x, enabled: e.target.checked }))} /> Exclude an area I draw (off by default)</label>
               <p className="mt-1 text-xs text-muted-foreground">Points inside a shape are skipped as &ldquo;outside area&rdquo;. Add a circle by its centre and radius.</p>
               {exclusion.shapes.length > 0 && (
                 <ul className="mt-2 divide-y divide-border rounded-lg border border-border text-xs">

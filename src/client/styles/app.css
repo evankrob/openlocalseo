@@ -175,7 +175,10 @@ body,
 .leaflet-container { font-family: inherit; }
 
 @media (max-width: 767px) {
-  .leaflet-container .leaflet-bar a { width: 40px; height: 40px; line-height: 40px; }
+  #root .leaflet-bar a { width: 40px; height: 40px; line-height: 40px; }
+  /* Zoom buttons side by side under the grid, so they do not cover the corner pin. */
+  .rank-map .leaflet-control-zoom { display: flex; margin: 0 0 6px 6px; }
+  .rank-map .leaflet-control-zoom a { border-bottom: 0; }
   /* Tables that become one block per row on phones (Table `stack`). */
   .stack-table thead { display: none; }
   .stack-table, .stack-table tbody { display: block; }

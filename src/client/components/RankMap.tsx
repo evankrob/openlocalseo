@@ -44,6 +44,10 @@ export const OSM_ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/co
 
 /** Widest map that fits a Letter or A4 page with normal margins. */
 const PRINT_WIDTH = 640;
+/** Short enough for the title, the four figures and the whole heatmap to share the first page. */
+const PRINT_HEIGHT = 420;
+/** Room under the grid for the zoom buttons on a narrow map. */
+const ZOOM_STRIP = 34;
 
 const SKIP_SHORT: Record<SkipReason, string> = { water: "water", outside_area: "outside area", user: "user" };
 
@@ -106,7 +110,8 @@ export function RankMap({
     const container = el.current;
     // Whole zoom steps can leave the grid at half the width of a phone map: allow in-between steps there.
     const narrow = container.clientWidth < 520;
-    const instance = L.map(container, { scrollWheelZoom: false, zoomControl: true, attributionControl: true, zoomSnap: narrow ? 0.25 : 1 });
+    const instance = L.map(container, { scrollWheelZoom: false, zoomControl: false, attributionControl: true, zoomSnap: narrow ? 0.25 : 1 });
+    L.control.zoom({ position: narrow ? "bottomleft" : "topleft" }).addTo(instance);
     L.tileLayer(OSM_TILES, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(instance);
     layer.current = L.layerGroup().addTo(instance);
     map.current = instance;
@@ -133,10 +138,21 @@ export function RankMap({
     };
     const beforePrint = () => {
       const { clientWidth: w, clientHeight: h } = container;
-      if (w > PRINT_WIDTH) layout(`${PRINT_WIDTH}px`, `${Math.min(h, PRINT_WIDTH)}px`, "");
-      else if (w > 0) container.style.zoom = String(Math.min(2, PRINT_WIDTH / w));
+      if (!w || !h) return;
+      if (narrow) {
+        // Fix the size first: the page is wide enough to switch on the taller desktop map.
+        container.style.width = `${w}px`;
+        container.style.height = `${h}px`;
+        container.style.zoom = String(Math.min(PRINT_HEIGHT / h, PRINT_WIDTH / w));
+        return;
+      }
+      instance.options.zoomSnap = 0.25;
+      layout(`${Math.min(w, PRINT_WIDTH)}px`, `${PRINT_HEIGHT}px`, "");
     };
-    const afterPrint = () => layout("", "", "");
+    const afterPrint = () => {
+      instance.options.zoomSnap = narrow ? 0.25 : 1;
+      layout("", "", "");
+    };
     window.addEventListener("beforeprint", beforePrint);
     window.addEventListener("afterprint", afterPrint);
     return () => {
@@ -200,7 +216,7 @@ export function RankMap({
     const fit = () => {
       if (key !== fitted.current && points.length) {
         fitted.current = key;
-        instance.fitBounds(L.latLngBounds(points.map((p) => [p.lat, p.lng] as [number, number])).pad(0.12));
+        instance.fitBounds(L.latLngBounds(points.map((p) => [p.lat, p.lng] as [number, number])).pad(0.12), { animate: false, paddingBottomRight: [0, instance.getContainer().clientWidth < 520 ? ZOOM_STRIP : 0] });
       }
     };
     refit.current = fit;

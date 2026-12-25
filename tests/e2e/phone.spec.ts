@@ -137,8 +137,39 @@ test("sends a report: copy feedback, full expiry day, title and print colours", 
     text: getComputedStyle(document.querySelector("h1")!).color,
   }));
   expect(printed.keepsColour).toBe("exact");
+  // The whole heatmap has to fit under the figures on page one.
+  const printedMap = await report.locator(".rank-map").evaluate((map) => {
+    window.dispatchEvent(new Event("beforeprint"));
+    const box = map.getBoundingClientRect();
+    const pins = [...map.querySelectorAll(".rank-pin")].map((pin) => pin.getBoundingClientRect());
+    window.dispatchEvent(new Event("afterprint"));
+    return { height: box.height, cropped: pins.filter((p) => p.top < box.top || p.bottom > box.bottom || p.left < box.left || p.right > box.right).length };
+  });
+  expect(printedMap.height).toBeLessThanOrEqual(425);
+  expect(printedMap.cropped).toBe(0);
   expect(printed.text).not.toMatch(/oklch\((0?\.9|9\d%)/);
   await context.close();
+});
+
+test("shows a changed point when it is tapped", async ({ page }) => {
+  await page.goto(trackerUrl);
+  await expect(page.locator(".rank-map").first().locator(".rank-pin")).toHaveCount(25);
+  await page.getByRole("button", { name: /Run scan now/ }).click();
+  await expect(page.getByText(/Scan in progress/)).toBeVisible();
+  await expect(page.getByText(/Scan in progress/)).toHaveCount(0, { timeout: 60_000 });
+  await page.getByRole("tab", { name: "Compare" }).click();
+  await page.getByTestId("compare-toggle-change").click();
+  await page.getByTestId("compare-delta-cell").first().tap();
+  await expect(page.getByText(/^Row 1, column 1:/)).toBeVisible();
+});
+
+test("shows all six pages in the phone menu", async ({ page }) => {
+  await page.goto("/");
+  for (const name of ["Dashboard", "New grid", "Alerts", "Businesses", "Usage", "Settings"]) {
+    const box = await page.getByRole("navigation").getByRole("link", { name }).boundingBox();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(390);
+  }
 });
 
 test("tells an expired report apart from one that failed to load", async ({ page }) => {

@@ -8,9 +8,10 @@ import { applyMarkupUsd, creditsForProviderUsd, estimateScanCostUsd, type QueueM
 import { SHORE_TOLERANCE_M } from "@/shared/skip/water";
 import { EMPTY_OVERRIDES, setCellOverride, type SkipOverrides } from "@/shared/skip/plan";
 import { get, post } from "../lib/api";
+import { saveGrid } from "../lib/save-grid";
 import type { Me, SkipPreview } from "../lib/types";
 import { GridPreview } from "../components/GridPreview";
-import { Button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, Select } from "../components/ui";
+import { Button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, LoadError, Select, Spinner } from "../components/ui";
 import { PageHeader } from "./shell";
 
 type Business = { id: string; name: string; lat: number; lng: number };
@@ -68,8 +69,8 @@ export function TrackerNew() {
   }, [size, queueMode, me.config, skipSummary]);
 
   const save = useMutation({
-    mutationFn: async (runNow: boolean) => {
-      const tracker = await post<{ id: string }>("/trackers", {
+    mutationFn: (runNow: boolean) => saveGrid(
+      () => post<{ id: string }>("/trackers", {
         businessId: business!.id,
         keyword,
         centerLat: center!.lat,
@@ -83,14 +84,21 @@ export function TrackerNew() {
         schedule: { frequency: monthly ? "monthly" : "none", day },
         autoSkipWater: skipWater,
         skipOverrides: overrides,
-      });
-      if (runNow) await post(`/trackers/${tracker.id}/scans`, { maxCostUsd: quote.charged });
-      return tracker.id;
-    },
-    onSuccess: (id) => nav(`/trackers/${id}`),
+      }),
+      runNow ? (id) => post(`/trackers/${id}/scans`, { maxCostUsd: quote.charged }) : undefined,
+    ),
+    onSuccess: ({ id, scanError }) => nav(`/trackers/${id}`, { state: scanError ? { scanError } : null }),
   });
 
-  if (businesses.data?.length === 0) {
+  if (!businesses.data) {
+    return (
+      <>
+        <PageHeader title="New grid scan" />
+        {businesses.isLoading ? <Spinner /> : <LoadError what="your businesses" error={businesses.error} onRetry={() => businesses.refetch()} />}
+      </>
+    );
+  }
+  if (businesses.data.length === 0) {
     return (
       <>
         <PageHeader title="New grid scan" />
@@ -105,30 +113,30 @@ export function TrackerNew() {
   return (
     <>
       <PageHeader title="New grid scan" description="Pick a business and keyword, shape the grid, and see what it will cost before anything runs." />
-      <div className="grid gap-6 lg:grid-cols-[400px_1fr]">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[400px_1fr]">
         <Card>
           <CardHeader title="Grid settings" />
           <form className="space-y-4 p-5" onSubmit={(e) => { e.preventDefault(); if (ready) save.mutate(true); }}>
             <Field label="Business">
               <Select value={business?.id ?? ""} onChange={(e) => { setBusinessId(e.target.value); setOverride(null); }}>
-                {businesses.data?.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                {businesses.data.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
               </Select>
             </Field>
             <Field label="Keyword" hint="What a customer would search, e.g. &ldquo;coffee shop&rdquo;.">
               <Input required value={keyword} onChange={(e) => setKeyword(e.target.value)} />
             </Field>
-            <Field label={`Grid size: ${size} x ${size} (${size * size} points)`}>
-              <input type="range" className="w-full" min={GRID_MIN_SIZE} max={GRID_MAX_SIZE} value={size} onChange={(e) => setSize(Number(e.target.value))} aria-label="Grid size" />
+            <Field label={`Grid size: ${size} x ${size} (${size * size} points)`} htmlFor="grid-size">
+              <input id="grid-size" type="range" className="h-11 w-full md:h-auto" min={GRID_MIN_SIZE} max={GRID_MAX_SIZE} value={size} onChange={(e) => setSize(Number(e.target.value))} aria-label="Grid size" />
             </Field>
             <Field label="Radius" hint="Distance from the center to the outer edge of the grid.">
               <div className="flex gap-2">
                 <Input type="number" min={0.5} step={0.5} value={radius} onChange={(e) => setRadius(Number(e.target.value))} />
-                <Select className="w-24" value={unit} onChange={(e) => setUnit(e.target.value as "km" | "mi")}><option value="mi">miles</option><option value="km">km</option></Select>
+                <Select aria-label="Radius unit" className="w-24" value={unit} onChange={(e) => setUnit(e.target.value as "km" | "mi")}><option value="mi">miles</option><option value="km">km</option></Select>
               </div>
               {radiusKm > 80 && <p className="text-xs text-destructive">Maximum radius is 80 km (50 mi).</p>}
             </Field>
-            <Field label="Skip water" hint={`Leaves out points that are on open water, more than ${SHORE_TOLERANCE_M} m from any shore. They are shown greyed out, never searched and never charged. Click a point on the map to switch it back on (or off).`}>
-              <label className="flex items-center gap-2 pt-1 text-sm"><input type="checkbox" checked={skipWater} onChange={(e) => setSkipWater(e.target.checked)} /> Skip points on open water</label>
+            <Field group label="Skip water" hint={`Leaves out points that are on open water, more than ${SHORE_TOLERANCE_M} m from any shore. They are shown greyed out, never searched and never charged. Click a point on the map to switch it back on (or off).`}>
+              <label className="flex min-h-11 items-center gap-2 text-sm md:min-h-0 md:pt-1"><input type="checkbox" checked={skipWater} onChange={(e) => setSkipWater(e.target.checked)} /> Skip points on open water</label>
             </Field>
             <Field label="Map zoom" hint="Fixed for every scan of this grid so results stay comparable over time. Lower zoom = wider viewport per point.">
               <Select value={zoom} onChange={(e) => setZoom(Number(e.target.value))}>
@@ -144,10 +152,10 @@ export function TrackerNew() {
             <Field label="Queue" hint={QUEUES.find((q) => q.value === queueMode)?.note}>
               <Select value={queueMode} onChange={(e) => setQueueMode(e.target.value as QueueMode)}>{QUEUES.map((q) => <option key={q.value} value={q.value}>{q.label}</option>)}</Select>
             </Field>
-            <Field label="Schedule">
+            <Field group label="Schedule">
               <div className="flex items-center gap-3 text-sm">
-                <label className="flex items-center gap-2"><input type="checkbox" checked={monthly} onChange={(e) => setMonthly(e.target.checked)} /> Scan monthly on day</label>
-                <Select className="w-20" disabled={!monthly} value={day} onChange={(e) => setDay(Number(e.target.value))}>{Array.from({ length: 28 }, (_, i) => i + 1).map((d) => <option key={d}>{d}</option>)}</Select>
+                <label className="flex min-h-11 items-center gap-2 md:min-h-0"><input type="checkbox" checked={monthly} onChange={(e) => setMonthly(e.target.checked)} /> Scan monthly on day</label>
+                <Select aria-label="Day of the month" className="w-20" disabled={!monthly} value={day} onChange={(e) => setDay(Number(e.target.value))}>{Array.from({ length: 28 }, (_, i) => i + 1).map((d) => <option key={d}>{d}</option>)}</Select>
               </div>
             </Field>
 
@@ -162,6 +170,7 @@ export function TrackerNew() {
                   {skipSummary.scannablePoints === 0 && <span className="text-destructive"> Nothing would be scanned: include some points.</span>}
                 </p>
               )}
+              {preview.isError && <p role="alert" className="mt-1 text-xs text-destructive">Could not check which points will be skipped, so this counts every point. The real cost can only be lower.</p>}
               <p className="mt-1 text-xs text-muted-foreground">
                 {me.config.billingMode === "hosted"
                   ? `${quote.credits} credits (DataForSEO cost $${quote.raw.toFixed(4)} + ${Math.round((me.config.markup - 1) * 100)}%).`
@@ -170,7 +179,7 @@ export function TrackerNew() {
             </div>
             <ErrorNote error={save.error} />
             <div className="flex gap-2">
-              <Button type="submit" disabled={!ready || save.isPending}>Save &amp; run scan</Button>
+              <Button type="submit" disabled={!ready || save.isPending}>{save.isPending ? "Saving..." : <>Save &amp; run scan</>}</Button>
               <Button type="button" variant="outline" disabled={!ready || save.isPending} onClick={() => save.mutate(false)}>Save only</Button>
             </div>
           </form>

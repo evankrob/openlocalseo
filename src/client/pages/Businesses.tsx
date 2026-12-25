@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { del, get, post } from "../lib/api";
-import { Button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, Select, Table, Td, Th } from "../components/ui";
+import { Button, ButtonLink, Card, CardHeader, EmptyState, ErrorNote, LoadError, Spinner, Field, Input, Select, Table, Td, Th } from "../components/ui";
 import { PageHeader } from "./shell";
 
 type Business = { id: string; name: string; businessType: "storefront" | "service_area"; placeId: string | null; domain: string | null; address: string | null; category: string | null; lat: number; lng: number };
@@ -17,11 +17,19 @@ export function Businesses() {
   const [geoBusy, setGeoBusy] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [needOne, setNeedOne] = useState(false);
-  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const [geoNote, setGeoNote] = useState<string | null>(null);
+  // Coordinates came from a picked address, so they go stale when the address is edited.
+  const [picked, setPicked] = useState(false);
+  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => {
+    const { value } = e.target;
+    setForm((f) => ({ ...f, [k]: value, ...(k === "address" && picked ? { lat: "", lng: "" } : {}) }));
+    if (k === "address") { setPicked(false); setGeoNote(null); }
+    if (k === "address" || k === "placeId") setNeedOne(false);
+  };
 
   const create = useMutation({
-    mutationFn: () =>
-      post("/businesses", {
+    mutationFn: (_name: string) =>
+      post<{ id: string }>("/businesses", {
         name: form.name,
         placeId: form.placeId || null,
         domain: form.domain || null,
@@ -35,6 +43,8 @@ export function Businesses() {
     onSuccess: () => {
       setForm({ name: "", placeId: "", domain: "", category: "", address: "", lat: "", lng: "" });
       setGeo([]);
+      setPicked(false);
+      setGeoNote(null);
       qc.invalidateQueries({ queryKey: ["businesses"] });
     },
   });
@@ -43,11 +53,18 @@ export function Businesses() {
   // Address lookup uses OpenStreetMap's Nominatim from the browser (no Google
   // APIs). Its usage policy allows light interactive use only.
   async function search() {
-    if (!form.address.trim()) return;
+    if (!form.address.trim()) { setGeoNote("Type an address first."); return; }
     setGeoBusy(true);
+    setGeoNote(null);
+    setGeo([]);
     try {
       const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(form.address)}`);
-      setGeo(res.ok ? ((await res.json()) as Geo[]) : []);
+      if (!res.ok) throw new Error(`Address search returned ${res.status}`);
+      const found = (await res.json()) as Geo[];
+      setGeo(found);
+      if (found.length === 0) setGeoNote("No match for that address. Check the spelling, or add the city and state.");
+    } catch {
+      setGeoNote("Address search is not answering right now. Try again, or press Add business: the address is looked up then too.");
     } finally {
       setGeoBusy(false);
     }
@@ -59,8 +76,8 @@ export function Businesses() {
       <Card>
         <CardHeader title="Add a business" />
         <form
-          className="grid gap-4 p-5 md:grid-cols-2"
-          onSubmit={(e) => { e.preventDefault(); if (!form.placeId.trim() && !form.address.trim()) { setNeedOne(true); return; } setNeedOne(false); create.mutate(); }}
+          className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2"
+          onSubmit={(e) => { e.preventDefault(); if (!form.placeId.trim() && !form.address.trim()) { setNeedOne(true); return; } setNeedOne(false); create.mutate(form.name); }}
         >
           <Field label="Business name"><Input required value={form.name} onChange={set("name")} placeholder="Maple & Ember Coffee Roasters" /></Field>
           <Field label="Website domain" hint="Used to recognise the business in results if no place ID."><Input value={form.domain} onChange={set("domain")} placeholder="example.com" /></Field>
@@ -77,11 +94,12 @@ export function Businesses() {
               <Input value={form.address} onChange={set("address")} placeholder="101 Main St, Raleigh, NC" onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); search(); } }} />
               <Button type="button" variant="outline" onClick={search} disabled={geoBusy}>{geoBusy ? "Searching" : "Find"}</Button>
             </div>
+            <p role="status" className="text-sm text-destructive empty:hidden">{geoNote}</p>
             {geo.length > 0 && (
               <ul className="mt-2 divide-y divide-border rounded-lg border border-border text-sm">
                 {geo.map((g) => (
                   <li key={g.display_name}>
-                    <button type="button" className="w-full px-3 py-2 text-left hover:bg-accent" onClick={() => { setForm((f) => ({ ...f, address: g.display_name, lat: Number(g.lat).toFixed(6), lng: Number(g.lon).toFixed(6) })); setGeo([]); }}>
+                    <button type="button" className="min-h-11 w-full px-3 py-2 text-left hover:bg-accent" onClick={() => { setForm((f) => ({ ...f, address: g.display_name, lat: Number(g.lat).toFixed(6), lng: Number(g.lon).toFixed(6) })); setGeo([]); setPicked(true); }}>
                       {g.display_name}
                     </button>
                   </li>
@@ -90,7 +108,7 @@ export function Businesses() {
             )}
           </Field>
           <div className="md:col-span-2">
-            <button type="button" className="text-sm text-muted-foreground underline" onClick={() => setAdvanced((a) => !a)}>{advanced ? "Hide advanced" : "Advanced: set exact coordinates"}</button>
+            <button type="button" aria-expanded={advanced} className="min-h-11 text-sm md:min-h-0 text-muted-foreground underline" onClick={() => setAdvanced((a) => !a)}>{advanced ? "Hide advanced" : "Advanced: set exact coordinates"}</button>
           </div>
           {advanced && (
             <>
@@ -99,29 +117,37 @@ export function Businesses() {
             </>
           )}
           <div className="md:col-span-2 space-y-2">
-            {needOne && <p className="text-sm text-destructive">Add a Google place ID or an address so we can find the business on the map.</p>}
+            {needOne && <p role="alert" className="text-sm text-destructive">Add a Google place ID or an address so we can find the business on the map.</p>}
             <ErrorNote error={create.error} />
             <Button type="submit" disabled={create.isPending}>{create.isPending ? "Finding location..." : "Add business"}</Button>
+            {create.data && (
+              <p role="status" className="rounded-lg border border-success/40 bg-success/10 px-4 py-3 text-sm">
+                <strong>{create.variables} added.</strong> Next: <Link className="font-medium underline" to={`/trackers/new?business=${create.data.id}`}>set up a grid scan</Link>.
+              </p>
+            )}
           </div>
         </form>
       </Card>
       <Card>
-        {list.data?.length === 0 ? (
-          <EmptyState title="No businesses yet" />
+        {remove.error && <div className="p-4"><ErrorNote error={remove.error} /></div>}
+        {list.isLoading ? <div className="p-5"><Spinner /></div> : !list.data ? (
+          <div className="p-4"><LoadError what="your businesses" error={list.error} onRetry={() => list.refetch()} /></div>
+        ) : list.data.length === 0 ? (
+          <EmptyState title="No businesses yet">Add your first one above. You need its name and either an address or a Google place ID.</EmptyState>
         ) : (
-          <Table>
+          <Table stack>
             <thead><tr><Th>Name</Th><Th>Type</Th><Th>Match on</Th><Th>Location</Th><Th /></tr></thead>
             <tbody>
-              {list.data?.map((b) => (
+              {list.data.map((b) => (
                 <tr key={b.id}>
                   <Td><Link to={`/businesses/${b.id}`} className="font-medium hover:underline">{b.name}</Link><div className="text-xs text-muted-foreground">{b.address}</div></Td>
-                  <Td className="text-xs">{b.businessType === "service_area" ? "Service area" : "Storefront"}</Td>
-                  <Td className="text-xs">{b.placeId ? "Place ID" : b.domain ? `Domain: ${b.domain}` : "Name"}</Td>
-                  <Td className="text-xs tabular-nums">{b.lat.toFixed(4)}, {b.lng.toFixed(4)}</Td>
-                  <Td className="space-x-2 text-right">
-                    <Link to={`/businesses/${b.id}`}><Button size="sm" variant="outline">Profile &amp; reviews</Button></Link>
-                    <Link to={`/trackers/new?business=${b.id}`}><Button size="sm" variant="outline">New grid</Button></Link>
-                    <Button size="sm" variant="ghost" onClick={() => { if (confirm(`Remove ${b.name} and its trackers? Scan history is kept but hidden.`)) remove.mutate(b.id); }}>Remove</Button>
+                  <Td label="Type" className="text-xs">{b.businessType === "service_area" ? "Service area" : "Storefront"}</Td>
+                  <Td label="Match on" className="text-xs">{b.placeId ? "Place ID" : b.domain ? `Domain: ${b.domain}` : "Name"}</Td>
+                  <Td label="Location" className="text-xs tabular-nums">{b.lat.toFixed(4)}, {b.lng.toFixed(4)}</Td>
+                  <Td><div className="flex flex-wrap gap-2 md:justify-end">
+                    <ButtonLink to={`/businesses/${b.id}`} size="sm" variant="outline">Profile &amp; reviews</ButtonLink>
+                    <ButtonLink to={`/trackers/new?business=${b.id}`} size="sm" variant="outline">New grid</ButtonLink>
+                    <Button size="sm" variant="ghost" onClick={() => { if (confirm(`Remove ${b.name} and its trackers? Scan history is kept but hidden.`)) remove.mutate(b.id); }}>Remove</Button></div>
                   </Td>
                 </tr>
               ))}

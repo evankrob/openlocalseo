@@ -12,20 +12,33 @@ const WORKSPACE_KEY = "olseo_workspace";
 export const getWorkspaceId = () => localStorage.getItem(WORKSPACE_KEY);
 export const setWorkspaceId = (id: string) => localStorage.setItem(WORKSPACE_KEY, id);
 
+/** Error pages from a proxy or a crashed server are HTML, not JSON. */
+function parse(text: string, res: Response) {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ApiError("INTERNAL_ERROR", `The app returned an unexpected answer (${res.status}). Try again.`, res.status);
+  }
+}
+
 export async function api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
   const workspace = getWorkspaceId();
-  const res = await fetch(`/api${path}`, {
+  const request = {
     method,
     headers: {
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
       ...(workspace ? { "x-workspace-id": workspace } : {}),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
+  };
+  // The browser only says "Failed to fetch" here, which means nothing to most people.
+  const res = await fetch(`/api${path}`, request).catch(() => {
+    throw new ApiError("NETWORK", "Could not reach the app. Check your connection and try again.", 0);
   });
-  const text = await res.text();
-  const json = text ? JSON.parse(text) : null;
+  const json = parse(await res.text(), res);
   if (!res.ok) {
-    const err = json?.error ?? { code: "INTERNAL_ERROR", message: res.statusText };
+    const err = json?.error ?? { code: "INTERNAL_ERROR", message: res.statusText || `The app returned an error (${res.status}). Try again.` };
     throw new ApiError(err.code, err.message, res.status);
   }
   return json as T;

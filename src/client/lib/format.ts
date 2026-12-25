@@ -1,7 +1,16 @@
+import { fromKm, type DistanceUnit } from "@/shared/grid";
+
 export const fmtDate = (iso: string) =>
   new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 export const fmtDateTime = (iso: string) =>
   new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+/** For dates the server keeps in UTC (schedules): local time would show the evening before in the Americas. */
+export const fmtDateUtc = (iso: string) =>
+  new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
+/** End of the chosen day where the user is, so a link that expires on the 31st still works on the 31st. */
+export const endOfLocalDay = (date: string) => new Date(`${date}T23:59:59.999`).toISOString();
+/** A radius in the unit it was entered in, e.g. "5 mi". Distances are stored in km. */
+export const fmtRadius = (km: number, unit: DistanceUnit) => `${Number(fromKm(km, unit).toFixed(1))} ${unit}`;
 export const fmtNum = (n: number | null | undefined, digits = 1) => (n == null ? "-" : n.toFixed(digits));
 export const fmtUsd = (n: number, digits = 4) => `$${n.toFixed(digits)}`;
 export const fmtPct = (n: number | null | undefined) => (n == null ? "-" : `${n.toFixed(1)}%`);

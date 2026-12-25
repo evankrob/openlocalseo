@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { chargeLabel, scanBreakdown } from "./format";
+import { toKm } from "@/shared/grid";
+import { chargeLabel, endOfLocalDay, fmtDateUtc, fmtRadius, scanBreakdown } from "./format";
 
 const quote = { points: 49, queueMode: "standard", chargedUsd: 0.0753, credits: 49 };
 
@@ -30,5 +31,20 @@ describe("scan cost labels", () => {
     const skipQuote = { points: 16, gridPoints: 49, skippedPoints: 33, queueMode: "standard", chargedUsd: 0.0096, credits: 10 };
     expect(scanBreakdown(skipQuote, "byok")).toBe("16 of 49 points (7x7) on the standard queue; 33 skipped and not charged. Upper-bound DataForSEO estimate; the real cost is recorded per call.");
     expect(scanBreakdown({ ...quote, gridPoints: 49, skippedPoints: 0 }, "byok")).toContain("49 points (7x7)");
+  });
+});
+
+describe("dates and distances", () => {
+  it("shows a UTC schedule date as the day that was chosen", () => {
+    expect(fmtDateUtc("2026-11-01T00:00:00.000Z")).toMatch(/\b1\b/);
+    expect(fmtDateUtc("2026-11-01T00:00:00.000Z")).not.toMatch(/31/);
+  });
+  it("expires a link at the end of the chosen day, not the start", () => {
+    const end = new Date(endOfLocalDay("2027-01-31"));
+    expect([end.getFullYear(), end.getMonth(), end.getDate(), end.getHours(), end.getMinutes()]).toEqual([2027, 0, 31, 23, 59]);
+  });
+  it("shows a radius in the unit it was entered in", () => {
+    expect(fmtRadius(toKm(5, "mi"), "mi")).toBe("5 mi");
+    expect(fmtRadius(2.5, "km")).toBe("2.5 km");
   });
 });

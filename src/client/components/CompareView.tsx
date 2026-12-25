@@ -1,7 +1,7 @@
 // Before/after comparison of two scans of one tracker: summary table, side-by-side
 // maps, and a per-point change grid. Pure maths lives in src/shared/compare.ts.
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { cellAt, emptyGrid, setCell } from "@/shared/grid";
 import {
   changeLabel, changeTitle, comparePoints, countChanges, foundCounts, metricRows, shapeMismatches,
@@ -13,15 +13,15 @@ import { fmtDateTime, fmtNum, fmtPct } from "../lib/format";
 import type { ScanDetail, ScanListItem } from "../lib/types";
 import { RankLegend, RankMap } from "./RankMap";
 import { ScannedNote } from "./ScanView";
-import { Card, CardHeader, EmptyState, Spinner } from "./ui";
+import { Card, CardHeader, EmptyState, LoadError, Spinner } from "./ui";
 
 type View = "side" | "change";
 
 const KIND_CLASS: Record<PointChange["kind"], string> = {
-  improved: "bg-success/20 text-success border-success/50",
-  new: "bg-success/30 text-success border-success/60",
+  improved: "bg-success/15 text-success border-success/50",
+  new: "bg-success/20 text-success border-success/60",
   declined: "bg-destructive/15 text-destructive border-destructive/50",
-  lost: "bg-destructive/25 text-destructive border-destructive/60",
+  lost: "bg-destructive/20 text-destructive border-destructive/60",
   unchanged: "bg-muted text-muted-foreground border-border",
   unknown: "bg-card text-muted-foreground border-dashed border-border",
 };
@@ -66,7 +66,7 @@ export function CompareView({ scans }: { scans: ScanListItem[] }) {
         value={value}
         onChange={(e) => setter(e.target.value)}
         aria-invalid={value === other}
-        className={cn("h-9 w-full min-w-0 rounded-lg border bg-card px-2 text-sm", value === other ? "border-destructive" : "border-input")}
+        className={cn("h-11 w-full min-w-0 rounded-lg border bg-card px-2 text-base md:h-9 md:text-sm", value === other ? "border-destructive" : "border-input")}
       >
         {scans.map((s) => <option key={s.id} value={s.id}>{scanLabel(s)}</option>)}
       </select>
@@ -78,10 +78,10 @@ export function CompareView({ scans }: { scans: ScanListItem[] }) {
       <Card className="flex flex-col gap-3 p-3 md:flex-row md:items-center">
         <div className="flex flex-1 flex-col gap-2 md:flex-row md:gap-4">{pickers}</div>
         <div className="flex items-center gap-2">
-          <button type="button" data-testid="compare-swap" onClick={() => { setBefore(after); setAfter(before); }} className="h-9 rounded-lg border border-input px-3 text-sm hover:bg-accent" title="Swap Before and After">⇄ Swap</button>
+          <button type="button" data-testid="compare-swap" onClick={() => { setBefore(after); setAfter(before); }} className="h-11 whitespace-nowrap rounded-lg border border-input px-3 md:h-9 text-sm hover:bg-accent" title="Swap Before and After">⇄ Swap</button>
           <div role="group" aria-label="Compare view" data-testid="compare-toggle" className="flex rounded-lg border border-input p-0.5 text-sm">
             {([["side", "Side by side"], ["change", "Change"]] as const).map(([key, label]) => (
-              <button key={key} type="button" aria-pressed={view === key} data-testid={`compare-toggle-${key}`} onClick={() => setView(key)} className={cn("rounded-md px-3 py-1.5", view === key ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>{label}</button>
+              <button key={key} type="button" aria-pressed={view === key} data-testid={`compare-toggle-${key}`} onClick={() => setView(key)} className={cn("whitespace-nowrap rounded-md px-3 py-2.5 md:py-1.5", view === key ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")}>{label}</button>
             ))}
           </div>
         </div>
@@ -93,7 +93,7 @@ export function CompareView({ scans }: { scans: ScanListItem[] }) {
           These scans use a different {mismatch.join(", ")}, so their points can&apos;t be matched. Pick two scans with the same grid settings.
         </Card>
       )}
-      {!same && mismatch.length === 0 && (!a || !b) && <Spinner />}
+      {!same && mismatch.length === 0 && (!a || !b) && (qa.isError || qb.isError ? <LoadError what="these scans" error={qa.error ?? qb.error} onRetry={() => { qa.refetch(); qb.refetch(); }} /> : <Spinner />)}
 
       {ready && (
         <>
@@ -185,8 +185,10 @@ function ChangeGrid({ changes, gridSize }: { changes: PointChange[]; gridSize: n
     return g;
   }, [changes, gridSize]);
   const dense = gridSize > 11;
+  const [picked, setPicked] = useState<PointChange | null>(null);
+  useEffect(() => setPicked(null), [changes]);
   return (
-    <div className="mx-auto w-full max-w-[640px]" data-testid="compare-delta-grid" role="grid" aria-label="Rank change per grid point, north at top">
+    <div className="mx-auto w-full max-w-[640px]" data-testid="compare-delta-grid" role="group" aria-label="Rank change per grid point, north at top">
       <div className="grid gap-1" style={{ gridTemplateColumns: `repeat(${gridSize}, minmax(0, 1fr))` }}>
         {Array.from({ length: gridSize * gridSize }, (_, i) => {
           const row = Math.floor(i / gridSize);
@@ -198,10 +200,12 @@ function ChangeGrid({ changes, gridSize }: { changes: PointChange[]; gridSize: n
               key={i}
               type="button"
               title={changeTitle(c)}
+              aria-pressed={picked === c}
+              onClick={() => setPicked(c)}
               aria-label={`Row ${row + 1}, column ${col + 1}: ${changeTitle(c)}`}
               data-testid="compare-delta-cell"
               data-kind={c.kind}
-              className={cn("flex aspect-square flex-col items-center justify-center rounded border font-semibold leading-none", dense ? "text-[9px] sm:text-[11px]" : "text-[11px] sm:text-sm", KIND_CLASS[c.kind])}
+              className={cn("flex aspect-square flex-col items-center justify-center rounded border font-semibold leading-none", dense ? "text-[9px] sm:text-[11px]" : "text-[11px] sm:text-sm", KIND_CLASS[c.kind], picked === c && "ring-2 ring-foreground")}
             >
               {changeLabel(c)}
               {!dense && c.kind !== "unknown" && <span className="mt-0.5 hidden text-[10px] font-normal opacity-80 sm:block">{c.before ?? "20+"}→{c.after ?? "20+"}</span>}
@@ -209,7 +213,7 @@ function ChangeGrid({ changes, gridSize }: { changes: PointChange[]; gridSize: n
           );
         })}
       </div>
-      <p className="mt-2 text-center text-xs text-muted-foreground">North is up. Tap or hover a point to see before → after.</p>
+      <p role="status" className="mt-2 text-center text-sm">{picked ? <><strong>Row {picked.row + 1}, column {picked.col + 1}:</strong> {changeTitle(picked)}</> : <span className="text-xs text-muted-foreground">North is up. Tap a point to see before → after.</span>}</p>
     </div>
   );
 }

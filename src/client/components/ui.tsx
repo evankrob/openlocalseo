@@ -5,7 +5,7 @@ import type { ButtonHTMLAttributes, ComponentProps, HTMLAttributes, InputHTMLAtt
 import { Link, type LinkProps } from "react-router-dom";
 import { cn } from "../lib/cn";
 
-const button = cva(
+export const button = cva(
   "inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-colors disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-ring cursor-pointer",
   {
     variants: {

@@ -1,17 +1,17 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useOutletContext, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useOutletContext, useParams } from "react-router-dom";
 import { EMPTY_OVERRIDES, NO_EXCLUSION, SERVICE_AREA_BUFFER_M, setCellOverride, type Exclusion, type SkipOverrides } from "@/shared/skip/plan";
 import { SHORE_TOLERANCE_M } from "@/shared/skip/water";
 import { del, get, patch, post } from "../lib/api";
 import { cn } from "../lib/cn";
-import { chargeLabel, fmtDateTime, fmtNum, fmtPct, fmtUsd, scanBreakdown } from "../lib/format";
+import { chargeLabel, endOfLocalDay, fmtDateTime, fmtDateUtc, fmtNum, fmtPct, fmtRadius, fmtUsd, scanBreakdown } from "../lib/format";
 import type { Me, PointResults, ScanDetail, ScanListItem, ScanQuote, ScanViewData, ServiceAreaOverview, SkipPreview, TrackerSummary } from "../lib/types";
 import { CompareView } from "../components/CompareView";
 import { GridPreview } from "../components/GridPreview";
 import { ScanView, OtherListingsNote } from "../components/ScanView";
 import { TrendCharts } from "../components/TrendCharts";
-import { Badge, Button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, Select, Spinner, Table, Td, Th } from "../components/ui";
+import { Badge, Button, button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, LoadError, Select, Spinner, Table, Td, Th } from "../components/ui";
 import { statusTone } from "./Dashboard";
 import { PageHeader } from "./shell";
 
@@ -73,6 +73,8 @@ export function TrackerDetail() {
   const me = useOutletContext<Me>();
   const qc = useQueryClient();
   const nav = useNavigate();
+  // Set by the New grid page when the grid was saved but its first scan did not start.
+  const scanError = (useLocation().state as { scanError?: string } | null)?.scanError;
   const [tab, setTab] = useState<"latest" | "history" | "compare" | "points" | "share" | "settings">("latest");
 
   const tracker = useQuery({ queryKey: ["tracker", id], queryFn: () => get<TrackerSummary>(`/trackers/${id}`) });
@@ -115,7 +117,7 @@ export function TrackerDetail() {
     <>
       <PageHeader
         title={<>{t.business.name} <span className="font-normal text-muted-foreground">&ldquo;{t.keyword}&rdquo;</span></>}
-        description={`${t.gridSize}x${t.gridSize} grid, ${t.radiusKm.toFixed(1)} km radius, ${t.searchType === "maps" ? "Google Maps" : "Local Finder"}, ${t.queueMode} queue`}
+        description={`${t.gridSize}x${t.gridSize} grid, ${fmtRadius(t.radiusKm, t.radiusUnit)} radius, ${t.searchType === "maps" ? "Google Maps" : "Local Finder"}, ${t.queueMode} queue`}
         actions={
           <div className="flex w-full flex-col gap-1.5 sm:w-auto sm:items-end" data-testid="run-scan">
             <Button className="max-w-full whitespace-normal" disabled={!!active || run.isPending || !q} onClick={() => q && run.mutate(q.chargedUsd)}>
@@ -129,21 +131,27 @@ export function TrackerDetail() {
           </div>
         }
       />
+      {scanError && scans.data?.length === 0 && !run.isSuccess && !run.error && (
+        <Card role="alert" className="border-destructive/40 px-5 py-3 text-sm"><strong>Your grid is saved, but its first scan did not start.</strong> {scanError} Use &ldquo;Run scan now&rdquo; to try again; there is no need to create the grid again.</Card>
+      )}
       <ErrorNote error={run.error} />
       {active && <ScanProgress scanId={active.id} onDone={refresh} />}
       {!active && scans.data?.[0]?.status === "failed" && (
         <Card className="border-destructive/40 px-5 py-3 text-sm"><Badge tone="danger" className="mr-2">Last scan failed</Badge>{scans.data[0].error}</Card>
       )}
 
-      <div className="no-print flex gap-1 overflow-x-auto border-b border-border" role="tablist">
+      <div className="no-print flex flex-wrap gap-x-1 border-b border-border" role="tablist" aria-label="Grid views">
         {([["latest", "Latest scan"], ["history", "History & trends"], ["compare", "Compare"], ["points", "Grid points"], ["share", "Client report"], ["settings", "Schedule"]] as const).map(([key, label]) => (
-          <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)} className={cn("-mb-px shrink-0 whitespace-nowrap border-b-2 px-4 py-2 text-sm", tab === key ? "border-primary font-medium" : "border-transparent text-muted-foreground hover:text-foreground")}>{label}</button>
+          <button key={key} role="tab" aria-selected={tab === key} onClick={() => setTab(key)} className={cn("-mb-px shrink-0 whitespace-nowrap border-b-2 px-3 py-3 text-sm md:px-4 md:py-2", tab === key ? "border-primary font-medium" : "border-transparent text-muted-foreground hover:text-foreground")}>{label}</button>
         ))}
       </div>
 
-      {tab === "latest" && (latest ? <LatestScan scanId={latest.id} /> : <Card><EmptyState title="No completed scan yet">Run a scan to see the heatmap.</EmptyState></Card>)}
-      {tab === "history" && <History trackerId={id} scans={scans.data ?? []} />}
-      {tab === "compare" && <CompareView scans={completed} />}
+      {["latest", "history", "compare"].includes(tab) && !scans.data && (scans.isLoading ? <Spinner /> : <LoadError what="this grid's scans" error={scans.error} onRetry={() => scans.refetch()} />)}
+      {tab === "latest" && scans.data && (latest ? <LatestScan scanId={latest.id} />
+        : active ? <Card><EmptyState title="The heatmap will appear here">It loads by itself when the scan finishes.</EmptyState></Card>
+        : <Card><EmptyState title="No completed scan yet">Run a scan to see the heatmap.</EmptyState></Card>)}
+      {tab === "history" && scans.data && <History scans={scans.data} />}
+      {tab === "compare" && scans.data && <CompareView scans={completed} />}
       {tab === "points" && <GridPoints tracker={t} onSaved={refresh} />}
       {tab === "share" && <Share trackerId={id} admin={me.workspace.role !== "member"} />}
       {tab === "settings" && <Schedule tracker={t} onSaved={refresh} onArchived={() => nav("/")} hosted={hosted} admin={me.workspace.role !== "member"} />}
@@ -153,7 +161,7 @@ export function TrackerDetail() {
 
 function LatestScan({ scanId }: { scanId: string }) {
   const q = useQuery({ queryKey: ["scan", scanId], queryFn: () => get<ScanDetail>(`/scans/${scanId}`) });
-  if (!q.data) return <Spinner />;
+  if (!q.data) return q.isLoading ? <Spinner /> : <LoadError what="this scan" error={q.error} onRetry={() => q.refetch()} />;
   return (
     <>
       <p className="text-sm text-muted-foreground">Scanned {fmtDateTime(q.data.scan.createdAt)} &middot; <Link className="underline" to={`/scans/${scanId}`}>open scan</Link></p>
@@ -163,7 +171,7 @@ function LatestScan({ scanId }: { scanId: string }) {
   );
 }
 
-function History({ trackerId, scans }: { trackerId: string; scans: ScanListItem[] }) {
+function History({ scans }: { scans: ScanListItem[] }) {
   const completed = scans.filter((s) => s.status === "completed");
   return (
     <div className="space-y-4">
@@ -171,25 +179,24 @@ function History({ trackerId, scans }: { trackerId: string; scans: ScanListItem[
       <Card>
         <CardHeader title="Scan history" />
         {scans.length === 0 ? <EmptyState title="No scans yet" /> : (
-          <Table>
+          <Table stack>
             <thead><tr><Th>Date</Th><Th>Status</Th><Th className="text-right">ATRP</Th><Th className="text-right">ARP</Th><Th className="text-right">SoLV</Th><Th>Trigger</Th><Th className="text-right">Cost</Th></tr></thead>
             <tbody>
               {scans.map((s) => (
                 <tr key={s.id} className="hover:bg-accent/50">
                   <Td><Link className="text-primary underline" to={`/scans/${s.id}`}>{fmtDateTime(s.createdAt)}</Link></Td>
-                  <Td><Badge tone={statusTone(s.status)}>{s.status}</Badge>{s.error && <div className="mt-1 max-w-xs text-xs text-muted-foreground">{s.error}</div>}</Td>
-                  <Td className="text-right tabular-nums">{fmtNum(s.atrp)}</Td>
-                  <Td className="text-right tabular-nums">{fmtNum(s.arp)}</Td>
-                  <Td className="text-right tabular-nums">{fmtPct(s.solv)}</Td>
-                  <Td className="text-xs">{s.trigger}</Td>
-                  <Td className="text-right tabular-nums">{fmtUsd(s.costUsd)}</Td>
+                  <Td label="Status"><Badge tone={statusTone(s.status)}>{s.status}</Badge>{s.error && <div className="mt-1 max-w-xs text-xs text-muted-foreground">{s.error}</div>}</Td>
+                  <Td label="ATRP" className="text-right tabular-nums">{fmtNum(s.atrp)}</Td>
+                  <Td label="ARP" className="text-right tabular-nums">{fmtNum(s.arp)}</Td>
+                  <Td label="SoLV" className="text-right tabular-nums">{fmtPct(s.solv)}</Td>
+                  <Td label="Trigger" className="text-xs">{s.trigger}</Td>
+                  <Td label="Cost" className="text-right tabular-nums">{fmtUsd(s.costUsd)}</Td>
                 </tr>
               ))}
             </tbody>
           </Table>
         )}
       </Card>
-      <span hidden>{trackerId}</span>
     </div>
   );
 }
@@ -200,6 +207,7 @@ function GridPoints({ tracker, onSaved }: { tracker: TrackerSummary; onSaved: ()
   const [skipWater, setSkipWater] = useState(tracker.autoSkipWater);
   const [overrides, setOverrides] = useState<SkipOverrides>(tracker.skipOverrides);
   const [exclusion, setExclusion] = useState<Exclusion>(tracker.exclusion);
+  const [circleError, setCircleError] = useState<string | null>(null);
   const [circle, setCircle] = useState({ lat: tracker.centerLat.toFixed(5), lng: tracker.centerLng.toFixed(5), radiusKm: "1" });
   const area = useQuery({ queryKey: ["service-area", tracker.business.id], queryFn: () => get<ServiceAreaOverview>(`/businesses/${tracker.business.id}/service-area`) });
 
@@ -214,7 +222,11 @@ function GridPoints({ tracker, onSaved }: { tracker: TrackerSummary; onSaved: ()
   const quote = preview.data?.quote;
   const addCircle = () => {
     const lat = Number(circle.lat), lng = Number(circle.lng), radiusKm = Number(circle.radiusKm);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || !(radiusKm > 0) || radiusKm > 80) return;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || !(radiusKm > 0) || radiusKm > 80) {
+      setCircleError("Enter a latitude, a longitude and a radius between 0 and 80 km.");
+      return;
+    }
+    setCircleError(null);
     setExclusion((e) => ({ enabled: true, shapes: [...e.shapes, { type: "circle", lat, lng, radiusKm }] }));
   };
 
@@ -222,7 +234,7 @@ function GridPoints({ tracker, onSaved }: { tracker: TrackerSummary; onSaved: ()
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_380px]">
       <Card className="self-start p-3">
         <GridPreview
-          className="h-[480px] w-full overflow-hidden rounded-xl border border-border"
+          className="h-[360px] w-full sm:h-[480px] overflow-hidden rounded-xl border border-border"
           center={{ lat: tracker.centerLat, lng: tracker.centerLng }}
           size={tracker.gridSize}
           radiusKm={tracker.radiusKm}
@@ -245,7 +257,7 @@ function GridPoints({ tracker, onSaved }: { tracker: TrackerSummary; onSaved: ()
                 </div>
                 <div>Estimated cost <strong className="tabular-nums">${quote.chargedUsd.toFixed(4)}</strong> for {quote.points} searches.</div>
               </>
-            ) : <Spinner />}
+            ) : preview.isError ? <LoadError what="the skip preview" error={preview.error} onRetry={() => preview.refetch()} /> : <Spinner />}
             <p className="text-xs text-muted-foreground">Changes apply to future scans. Scans already run keep the points they scanned and skipped.</p>
           </div>
         </Card>
@@ -288,10 +300,11 @@ function GridPoints({ tracker, onSaved }: { tracker: TrackerSummary; onSaved: ()
               </div>
               <div className="mt-1 text-xs text-muted-foreground">latitude, longitude, radius (km)</div>
               <Button className="mt-2" type="button" size="sm" variant="outline" onClick={addCircle}>Add circle</Button>
+              {circleError && <p role="alert" className="mt-1 text-xs text-destructive">{circleError}</p>}
             </div>
             <ErrorNote error={save.error} />
             <div className="flex flex-wrap gap-2">
-              <Button type="button" disabled={!dirty || save.isPending} onClick={() => save.mutate()}>Save for future scans</Button>
+              <Button type="button" disabled={!dirty || save.isPending} onClick={() => save.mutate()}>{save.isSuccess && !dirty ? "Saved" : "Save for future scans"}</Button>
               <Button type="button" variant="outline" disabled={overrides.include.length + overrides.exclude.length === 0} onClick={() => setOverrides(EMPTY_OVERRIDES)}>Reset my point choices</Button>
               {exclusion.shapes.length === 0 && !exclusion.enabled ? null : <Button type="button" variant="ghost" onClick={() => setExclusion(NO_EXCLUSION)}>Clear drawn areas</Button>}
             </div>
@@ -311,9 +324,11 @@ function Share({ trackerId, admin }: { trackerId: string; admin: boolean }) {
   const [competitors, setCompetitors] = useState(true);
   const [expiry, setExpiry] = useState("");
   const [created, setCreated] = useState<string | null>(null);
+  const [copied, setCopied] = useState<"yes" | "failed" | null>(null);
+  const copy = (url: string) => navigator.clipboard.writeText(url).then(() => setCopied("yes"), () => setCopied("failed"));
   const create = useMutation({
-    mutationFn: () => post<{ url: string }>(`/trackers/${trackerId}/shares`, { label: label || null, showCompetitors: competitors, expiresAt: expiry ? new Date(expiry).toISOString() : null }),
-    onSuccess: (r) => { setCreated(r.url); setLabel(""); qc.invalidateQueries({ queryKey: ["shares", trackerId] }); },
+    mutationFn: () => post<{ url: string }>(`/trackers/${trackerId}/shares`, { label: label || null, showCompetitors: competitors, expiresAt: expiry ? endOfLocalDay(expiry) : null }),
+    onSuccess: (r) => { setCreated(r.url); setCopied(null); setLabel(""); qc.invalidateQueries({ queryKey: ["shares", trackerId] }); },
   });
   const revoke = useMutation({ mutationFn: (id: string) => del(`/shares/${id}`), onSuccess: () => qc.invalidateQueries({ queryKey: ["shares", trackerId] }) });
   if (!admin) return <Card><EmptyState title="Admins manage client report links" /></Card>;
@@ -322,9 +337,9 @@ function Share({ trackerId, admin }: { trackerId: string; admin: boolean }) {
       <Card>
         <CardHeader title="Create a client report link" description="A read-only page with your branding (set it under Settings). Anyone with the link can view it; revoke it any time." />
         <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-3" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
-          <Field label="Label"><Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Acme Dental - monthly" /></Field>
-          <Field label="Expires (optional)"><Input type="date" value={expiry} onChange={(e) => setExpiry(e.target.value)} /></Field>
-          <Field label="Include"><label className="flex items-center gap-2 pt-2 text-sm"><input type="checkbox" checked={competitors} onChange={(e) => setCompetitors(e.target.checked)} /> Competitor view</label></Field>
+          <Field label="Label" hint="Only you see this."><Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Acme Dental - monthly" /></Field>
+          <Field label="Expires (optional)" hint="Works until the end of this day. Leave empty for no end date."><Input type="date" min={new Date().toLocaleDateString("en-CA")} value={expiry} onChange={(e) => setExpiry(e.target.value)} /></Field>
+          <Field group label="Include"><label className="flex min-h-11 items-center gap-2 text-sm md:min-h-9"><input type="checkbox" checked={competitors} onChange={(e) => setCompetitors(e.target.checked)} /> Competitor view</label></Field>
           <div className="md:col-span-3 space-y-2">
             <ErrorNote error={create.error} />
             <Button type="submit" disabled={create.isPending}>Create link</Button>
@@ -333,23 +348,25 @@ function Share({ trackerId, admin }: { trackerId: string; admin: boolean }) {
         {created && (
           <div className="mx-5 mb-5 rounded-lg border border-success/40 bg-success/10 p-3 text-sm">
             <div className="font-medium">Link created. Copy it now; it is not shown again.</div>
-            <div className="mt-1 flex gap-2"><Input readOnly value={created} onFocus={(e) => e.currentTarget.select()} /><Button type="button" variant="outline" onClick={() => navigator.clipboard.writeText(created)}>Copy</Button><a href={created} target="_blank" rel="noreferrer"><Button type="button" variant="outline">Open</Button></a></div>
+            <div className="mt-2 flex flex-wrap gap-2 sm:flex-nowrap"><Input aria-label="Report link" readOnly value={created} onFocus={(e) => e.currentTarget.select()} /><Button type="button" variant="outline" onClick={() => copy(created)}>Copy</Button><a className={button({ variant: "outline" })} href={created} target="_blank" rel="noreferrer">Open</a></div>
+            <p role="status" className="mt-2 empty:hidden">{copied === "yes" ? "Copied. Paste it into your message to the client." : copied === "failed" ? "Your browser blocked copying. Select the link above and copy it by hand." : null}</p>
           </div>
         )}
       </Card>
       <Card>
         <CardHeader title="Links" />
-        {shares.data?.length === 0 ? <EmptyState title="No links yet" /> : (
-          <Table>
+        {revoke.error && <div className="p-4"><ErrorNote error={revoke.error} /></div>}
+        {!shares.data ? <div className="p-5">{shares.isLoading ? <Spinner /> : <LoadError what="your links" error={shares.error} onRetry={() => shares.refetch()} />}</div> : shares.data.length === 0 ? <EmptyState title="No links yet" /> : (
+          <Table stack>
             <thead><tr><Th>Label</Th><Th>Created</Th><Th>Views</Th><Th>Status</Th><Th /></tr></thead>
             <tbody>
-              {shares.data?.map((s) => (
+              {shares.data.map((s) => (
                 <tr key={s.id}>
                   <Td>{s.label ?? "Untitled"}<div className="text-xs text-muted-foreground">{s.showCompetitors ? "With competitors" : "No competitors"}</div></Td>
-                  <Td className="text-xs">{fmtDateTime(s.createdAt)}</Td>
-                  <Td className="tabular-nums">{s.viewCount}</Td>
-                  <Td>{s.revokedAt ? <Badge tone="danger">Revoked</Badge> : s.expiresAt && s.expiresAt < new Date().toISOString() ? <Badge tone="warning">Expired</Badge> : <Badge tone="success">Active</Badge>}</Td>
-                  <Td className="text-right">{!s.revokedAt && <Button size="sm" variant="ghost" onClick={() => revoke.mutate(s.id)}>Revoke</Button>}</Td>
+                  <Td label="Created" className="text-xs">{fmtDateTime(s.createdAt)}</Td>
+                  <Td label="Views" className="tabular-nums">{s.viewCount}</Td>
+                  <Td label="Status">{s.revokedAt ? <Badge tone="danger">Revoked</Badge> : s.expiresAt && s.expiresAt < new Date().toISOString() ? <Badge tone="warning">Expired</Badge> : <Badge tone="success">Active</Badge>}</Td>
+                  <Td className="text-right">{!s.revokedAt && <Button size="sm" variant="ghost" disabled={revoke.isPending} onClick={() => { if (confirm("Turn off this link? Anyone you sent it to can no longer open the report. This cannot be undone.")) revoke.mutate(s.id); }}>Revoke</Button>}</Td>
                 </tr>
               ))}
             </tbody>
@@ -365,19 +382,21 @@ function Schedule({ tracker, onSaved, onArchived, hosted, admin }: { tracker: Tr
   const [day, setDay] = useState(tracker.scheduleDay);
   const [queue, setQueue] = useState(tracker.queueMode);
   const save = useMutation({ mutationFn: () => patch(`/trackers/${tracker.id}`, { schedule: { frequency: monthly ? "monthly" : "none", day }, queueMode: queue }), onSuccess: onSaved });
+  const saved = save.isSuccess && monthly === (tracker.scheduleFrequency === "monthly") && day === tracker.scheduleDay && queue === tracker.queueMode;
   const archive = useMutation({ mutationFn: () => del(`/trackers/${tracker.id}`), onSuccess: onArchived });
   return (
     <Card>
-      <CardHeader title="Schedule" description="Monthly scans run from a daily Cron on the chosen day. Standard queue is the cheapest and fine for scheduled runs." />
+      <CardHeader title="Schedule" description="Run a scan by itself once a month. The Standard queue is the cheapest and fine for scheduled scans." />
       <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-3" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
-        <Field label="Monthly scan"><label className="flex items-center gap-2 pt-2 text-sm"><input type="checkbox" checked={monthly} onChange={(e) => setMonthly(e.target.checked)} /> Enabled</label></Field>
+        <Field group label="Monthly scan"><label className="flex min-h-11 items-center gap-2 text-sm md:min-h-9"><input type="checkbox" checked={monthly} onChange={(e) => setMonthly(e.target.checked)} /> Enabled</label></Field>
         <Field label="Day of month"><Select disabled={!monthly} value={day} onChange={(e) => setDay(Number(e.target.value))}>{Array.from({ length: 28 }, (_, i) => i + 1).map((d) => <option key={d}>{d}</option>)}</Select></Field>
         <Field label="Queue"><Select value={queue} onChange={(e) => setQueue(e.target.value as typeof queue)}><option value="standard">Standard</option><option value="priority">Priority</option><option value="live">Live</option></Select></Field>
         <div className="md:col-span-3 space-y-2">
-          <p className="text-xs text-muted-foreground">{tracker.nextRunAt && monthly ? `Next run: ${fmtDateTime(tracker.nextRunAt)} (UTC).` : "Not scheduled."}{hosted ? " Scheduled scans use your credits; a failed run because of low credits shows in the history." : ""} Grid size, radius and zoom can&rsquo;t change on an existing tracker, so history stays comparable. Create a new grid for a different shape.</p>
-          <ErrorNote error={save.error} />
-          <div className="flex gap-2">
+          <p className="text-xs text-muted-foreground">{tracker.nextRunAt && monthly ? `Next scan: ${fmtDateUtc(tracker.nextRunAt)}.` : "Not scheduled."}{hosted ? " Scheduled scans use your credits; a failed run because of low credits shows in the history." : ""} Grid size, radius and zoom can&rsquo;t change on an existing tracker, so history stays comparable. Create a new grid for a different shape.</p>
+          <ErrorNote error={save.error ?? archive.error} />
+          <div className="flex flex-wrap items-center gap-2">
             <Button type="submit" disabled={save.isPending}>Save</Button>
+            <span role="status" className="text-sm text-success empty:hidden">{saved ? "Saved" : null}</span>
             {admin && <Button type="button" variant="destructive" onClick={() => { if (confirm("Delete this tracker? Its scans are kept but it stops appearing.")) archive.mutate(); }}>Delete tracker</Button>}
           </div>
         </div>

@@ -2,6 +2,9 @@
 // for a second scan, add a second record, or touch the made-up demo data.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { must } from "@/shared/assert";
+import { asWorkspaceId } from "@/shared/ids";
+import { createTrackerOnce } from "@/worker/catalog";
+import type { Db } from "@/worker/db";
 import { MockDataForSeo } from "@/worker/dataforseo/mock";
 import { apiCalls, businesses, scans, trackers } from "@/worker/db/schema";
 import { createHarness } from "./helpers/harness";
@@ -116,6 +119,52 @@ describe("create_tracker", () => {
   });
 });
 
+describe("two creates that both pass the first check before either has saved", () => {
+  /** The db, except that saving to `table` waits until `count` callers are ready to save. */
+  function meetBeforeSaving(db: Db, table: unknown, count: number): Db {
+    let waiting = 0;
+    let open = () => {};
+    const everyone = new Promise<void>((resolve) => { open = resolve; });
+    return new Proxy(db, {
+      get(target, prop) {
+        if (prop !== "insert") return Reflect.get(target, prop, target);
+        return (into: typeof trackers) => into !== table ? target.insert(into) : {
+          values: async (row: typeof trackers.$inferInsert) => {
+            if (++waiting === count) open();
+            await everyone;
+            return target.insert(into).values(row);
+          },
+        };
+      },
+    });
+  }
+
+  it("leave one grid, also with different settings", async () => {
+    const { h, biz } = await withTracker();
+    const db = meetBeforeSaving(h.db, trackers, 2);
+    const [row] = await h.db.select().from(businesses);
+    const input = (gridSize: number) => ({
+      businessId: biz.businessId as string, keyword: "espresso", gridSize, radius: { value: 1, unit: "km" as const }, zoom: 15, searchType: "maps" as const,
+      queueMode: "standard" as const, device: "mobile" as const, languageCode: "en", depth: 20, schedule: { frequency: "none" as const, day: 1 },
+    });
+    const ws = asWorkspaceId(must(row, "business").workspaceId);
+    const [a, b] = await Promise.all([3, 5].map((size) => createTrackerOnce(db, ws, input(size))));
+    expect(a!.tracker.id).toBe(b!.tracker.id);
+    expect([a!.created, b!.created].sort()).toEqual([false, true]);
+    expect((await h.db.select().from(trackers)).filter((t) => t.keyword === "espresso")).toHaveLength(1);
+  });
+
+  it("leave one business", async () => {
+    const { h, tool } = await setup();
+    h.deps.db = meetBeforeSaving(h.db, businesses, 2);
+    const input = { name: "Example Cafe", placeId: "ChIJexample1", lat: 35.78, lng: -78.64, address: "1 Main St" };
+    const [a, b] = await Promise.all([tool("create_business", input), tool("create_business", input)]);
+    expect(a!.data.business.businessId).toBe(b!.data.business.businessId);
+    expect([a!.data.created, b!.data.created].sort()).toEqual([false, true]);
+    expect(await h.db.$count(businesses)).toBe(1);
+  });
+});
+
 describe("demo data", () => {
   it("cannot be scanned, scheduled or added to, is labeled, and is never taken for a real business", async () => {
     const { h, call, tool } = await setup();
@@ -128,6 +177,7 @@ describe("demo data", () => {
       ["run_scan", { trackerId, maxCostUsd: 1 }],
       ["resume_tracker", { trackerId }],
       ["create_tracker", { businessId: must(demo[0], "demo business").id, keyword: "new keyword" }],
+      ["create_tracker", { businessId: must(tracker, "demo grid").businessId, keyword: must(tracker, "demo grid").keyword }],
     ] as const) {
       expect(await tool(name, args), name).toMatchObject({ failed: true, text: expect.stringMatching(/demo/i) });
     }

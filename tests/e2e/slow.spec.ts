@@ -158,3 +158,23 @@ test("offers another try when the account or a scan does not load", async ({ pag
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("link", { name: "Settings" }).first()).toBeVisible();
 });
+
+test("the webhook card keeps what is typed while an earlier save is still running", async ({ page }) => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  // The webhook stays off, so nothing is ever sent.
+  await page.route(/\/api\/webhook-settings$/, async (route) => {
+    if (route.request().method() === "PUT") await held;
+    await route.continue();
+  });
+  await page.goto("/settings");
+  const url = page.getByPlaceholder("https://example.com/hooks/openlocalseo");
+  await url.fill("https://hooks.example.com/first");
+  await page.getByRole("button", { name: "Save webhook" }).click();
+  await url.fill("https://hooks.example.com/second");
+  const reloaded = page.waitForResponse((r) => r.url().endsWith("/api/webhook-settings") && r.request().method() === "GET");
+  release();
+  await reloaded;
+  await expect(page.getByRole("button", { name: "Save webhook" })).toBeEnabled();
+  await expect(url).toHaveValue("https://hooks.example.com/second");
+});

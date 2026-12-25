@@ -351,7 +351,7 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
     {
       method: "delete",
       path: "/api/businesses/:id",
-      access: "session",
+      access: "admin",
       handler: async (c) => {
         await archiveBusiness(db(c), ws(c), asBusinessId(param(c, "id")));
         return c.json({ ok: true });
@@ -411,7 +411,7 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
     {
       method: "delete",
       path: "/api/trackers/:id",
-      access: "session",
+      access: "admin",
       handler: async (c) => {
         await archiveTracker(db(c), ws(c), asTrackerId(param(c, "id")));
         return c.json({ ok: true });

@@ -4,6 +4,7 @@
 // workspace, error text or scan settings beyond what a client needs to read it.
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { AppError } from "@/shared/errors";
+import { REPORT_HISTORY_LIMIT } from "@/shared/limits";
 import type { BrandingInput } from "@/shared/schemas";
 import type { Db } from "./db";
 import { businesses, reportShares, scans, trackers, workspaceBranding, workspaces } from "./db/schema";
@@ -105,14 +106,20 @@ async function resolveShare(db: Db, token: string, now: Date) {
   return share;
 }
 
-export async function getPublicReport(db: Db, token: string, options: { scanId?: string; now?: Date; retentionDays?: number } = {}) {
-  const share = await resolveShare(db, token, options.now ?? new Date());
+/** Deleting a grid (or its business) also ends its report links. */
+async function liveTracker(db: Db, trackerId: string) {
   const [row] = await db
     .select({ tracker: trackers, business: businesses })
     .from(trackers)
     .innerJoin(businesses, eq(businesses.id, trackers.businessId))
-    .where(and(eq(trackers.id, share.trackerId), isNull(trackers.archivedAt)));
+    .where(and(eq(trackers.id, trackerId), isNull(trackers.archivedAt)));
   if (!row) throw new AppError("NOT_FOUND", "Report not found");
+  return row;
+}
+
+export async function getPublicReport(db: Db, token: string, options: { scanId?: string; now?: Date; retentionDays?: number } = {}) {
+  const share = await resolveShare(db, token, options.now ?? new Date());
+  const row = await liveTracker(db, share.trackerId);
 
   const history = await db
     .select({
@@ -127,7 +134,7 @@ export async function getPublicReport(db: Db, token: string, options: { scanId?:
     .from(scans)
     .where(and(eq(scans.trackerId, share.trackerId), eq(scans.status, "completed")))
     .orderBy(desc(scans.createdAt))
-    .limit(60);
+    .limit(REPORT_HISTORY_LIMIT);
   const selected = options.scanId ? history.find((h) => h.id === options.scanId) : history[0];
   if (options.scanId && !selected) throw new AppError("NOT_FOUND", "Scan not found");
 
@@ -176,4 +183,5 @@ export async function getPublicReport(db: Db, token: string, options: { scanId?:
 export async function getPublicPointResults(db: Db, token: string, scanId: string, pointId: string) {
   const share = await resolveShare(db, token, new Date());
   if (!share.showCompetitors) throw new AppError("NOT_FOUND", "Report not found");
+  await liveTracker(db, share.trackerId);
   return getPointResults(db, scanId, pointId, { trackerId: share.trackerId });}

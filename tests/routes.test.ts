@@ -68,6 +68,8 @@ const PUBLIC_ROUTES = [
 
 /** Routes that require the admin or owner role. */
 const ADMIN_ROUTES = [
+  "DELETE /api/businesses/:id",
+  "DELETE /api/trackers/:id",
   "GET /api/trackers/:id/shares",
   "POST /api/trackers/:id/shares",
   "DELETE /api/shares/:id",

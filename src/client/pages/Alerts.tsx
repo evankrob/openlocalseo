@@ -8,10 +8,11 @@ import { Badge, Button, ButtonLink, Card, EmptyState, ErrorNote, LoadError, Spin
 import { PageHeader } from "./shell";
 
 export const ALERTS_KEY = ["alerts"] as const;
+const ALERTS_SHOWN = 100;
 
 /** Unread count + list, shared by the nav badge, the dashboard banner and this page. */
 export function useAlerts(enabled = true) {
-  return useQuery({ queryKey: ALERTS_KEY, queryFn: () => get<AlertList>("/alerts?limit=100"), refetchInterval: 60_000, enabled });
+  return useQuery({ queryKey: ALERTS_KEY, queryFn: () => get<AlertList>(`/alerts?limit=${ALERTS_SHOWN}`), refetchInterval: 60_000, enabled });
 }
 
 const REASON_LABEL: Record<string, string> = {
@@ -129,6 +130,7 @@ export function AlertsPage() {
               </tbody>
             </Table>
           )}
+          {data.alerts.length >= ALERTS_SHOWN && <p className="px-5 py-3 text-xs text-muted-foreground">Showing the newest {data.alerts.length} alerts.</p>}
         </Card>
       )}
     </>

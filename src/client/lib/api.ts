@@ -22,6 +22,12 @@ function parse(text: string, res: Response) {
   }
 }
 
+/** Long enough for the slowest honest answer; without a limit a lost one leaves its button stuck for good. */
+const TIMEOUT_MS = { read: 30_000, write: 60_000 };
+
+/** No answer came back (as opposed to the app saying no), so a write may still have gone through. */
+export const isUnanswered = (error: unknown) => error instanceof ApiError && error.status === 0;
+
 export async function api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
   const workspace = getWorkspaceId();
   const request = {
@@ -31,12 +37,19 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
       ...(workspace ? { "x-workspace-id": workspace } : {}),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(method === "GET" ? TIMEOUT_MS.read : TIMEOUT_MS.write),
   };
-  // The browser only says "Failed to fetch" here, which means nothing to most people.
-  const res = await fetch(`/api${path}`, request).catch(() => {
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch(`/api${path}`, request);
+    text = await res.text();
+  } catch (error) {
+    // The browser only says "Failed to fetch" here, which means nothing to most people.
+    if ((error as Error | null)?.name === "TimeoutError") throw new ApiError("TIMEOUT", "The app took too long to answer. Try again in a moment.", 0);
     throw new ApiError("NETWORK", "Could not reach the app. Check your connection and try again.", 0);
-  });
-  const json = parse(await res.text(), res);
+  }
+  const json = parse(text, res);
   if (!res.ok) {
     const err = json?.error ?? { code: "INTERNAL_ERROR", message: res.statusText || `The app returned an error (${res.status}). Try again.` };
     throw new ApiError(err.code, err.message, res.status);

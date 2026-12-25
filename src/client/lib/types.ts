@@ -34,7 +34,7 @@ export type PointResults = {
   competitorsExpired?: boolean;
 };
 
-export type FailedJobs = { since: string; jobs: FailedJob[] };
+export type FailedJobs = { since: string; jobs: FailedJob[]; more: boolean };
 
 /** What the map + tables need; both the app and the public report map onto it. */
 export type ScanViewData = {

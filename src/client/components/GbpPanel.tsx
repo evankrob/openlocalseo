@@ -6,7 +6,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { Star } from "lucide-react";
 import { useState } from "react";
 import { Line, LineChart, ResponsiveContainer, Tooltip, YAxis } from "recharts";
-import { get, patch, post } from "../lib/api";
+import { get, isUnanswered, patch, post } from "../lib/api";
 import { fmtDate, fmtNum, fmtUsd } from "../lib/format";
 import type { GbpOverview, GbpQuote, ReviewPage, ReviewView } from "../lib/types";
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorNote, LoadError, Spinner, Stat } from "./ui";
@@ -113,8 +113,10 @@ export function GbpPanel({ businessId, billingMode }: { businessId: string; bill
     refetchInterval: (query) => (query.state.data?.attempt && ACTIVE.includes(query.state.data.attempt.status) ? 3000 : false),
   });
   const refresh = useMutation({
-    mutationFn: (maxCostUsd: number) => post(`/businesses/${businessId}/gbp/refresh`, { maxCostUsd }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: gbpKey(businessId) }),
+    // The newest snapshot on this page goes along: if there is a newer one, the server starts (and charges) nothing.
+    mutationFn: (maxCostUsd: number) => post(`/businesses/${businessId}/gbp/refresh`, { maxCostUsd, lastSeenSnapshotId: (overview.data?.attempt ?? overview.data?.latest)?.id ?? null }),
+    // After a failure too: a lost answer may have started it. The button stays off until the panel is fresh.
+    onSettled: () => qc.invalidateQueries({ queryKey: gbpKey(businessId) }),
   });
   const toggle = useMutation({
     mutationFn: (gbpTracking: boolean) => patch(`/businesses/${businessId}`, { gbpTracking }),
@@ -144,7 +146,7 @@ export function GbpPanel({ businessId, billingMode }: { businessId: string; bill
         }
       />
       <div className="space-y-4 p-5">
-        <ErrorNote error={refresh.error ?? toggle.error ?? overview.error} />
+        <ErrorNote error={(running && isUnanswered(refresh.error) ? null : refresh.error) ?? toggle.error ?? overview.error} />
         {!hasPlaceId && (
           <p className="text-sm text-muted-foreground">This business has no Google place ID, so its profile cannot be tracked. Add the business again with the place ID (it starts with ChIJ).</p>
         )}

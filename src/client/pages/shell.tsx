@@ -5,7 +5,7 @@ import { Link, NavLink, Navigate, Outlet, useLocation } from "react-router-dom";
 import { ApiError, get, post, setWorkspaceId } from "../lib/api";
 import { cn } from "../lib/cn";
 import type { Me } from "../lib/types";
-import { Badge, Spinner } from "../components/ui";
+import { Badge, Button, Spinner } from "../components/ui";
 import { useAlerts } from "./Alerts";
 
 export function useMe() {
@@ -41,6 +41,7 @@ export function Shell() {
         <div>
           <p className="font-medium">Could not load your account</p>
           <p className="mt-1 text-sm text-muted-foreground">{me.error instanceof Error ? me.error.message : "Unknown error"}</p>
+          <Button type="button" variant="outline" className="mt-4" disabled={me.isFetching} onClick={() => me.refetch()}>Try again</Button>
         </div>
       </div>
     );

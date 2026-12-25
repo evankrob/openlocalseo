@@ -64,6 +64,8 @@ export function TrackerNew() {
     placeholderData: keepPreviousData,
   });
   const skipSummary = preview.data?.summary;
+  // The price on screen still belongs to the previous grid: wait for the new one before spending.
+  const pricing = preview.isPlaceholderData || preview.isLoading;
 
   const quote = useMemo(() => {
     // Only the points that will really be searched are charged.
@@ -90,7 +92,7 @@ export function TrackerNew() {
         autoSkipWater: skipWater,
         skipOverrides: overrides,
       }),
-      runNow ? (id) => post(`/trackers/${id}/scans`, { maxCostUsd: quote.charged }) : undefined,
+      runNow ? (id) => post(`/trackers/${id}/scans`, { maxCostUsd: quote.charged, lastSeenScanId: null }) : undefined,
     ),
     onSuccess: ({ id, scanError }) => nav(`/trackers/${id}`, { state: scanError ? { scanError } : null }),
   });
@@ -118,7 +120,7 @@ export function TrackerNew() {
   const settings = (
     <Card key="settings" className="max-lg:[&_:is(input,select,button)]:scroll-mt-64 sm:max-lg:[&_:is(input,select,button)]:scroll-mt-96">
       <CardHeader title="Grid settings" description={wide ? undefined : "Tap the map to move the grid center. Tap a blue dot to skip that point, or a grey one to scan it."} />
-      <form className="space-y-4 p-5" onSubmit={(e) => { e.preventDefault(); if (ready) save.mutate(true); }}>
+      <form className="space-y-4 p-5" onSubmit={(e) => { e.preventDefault(); if (ready && !pricing && !save.isPending) save.mutate(true); }}>
         <Field label="Business">
           <Select value={business?.id ?? ""} onChange={(e) => { setBusinessId(e.target.value); setOverride(null); }}>
             {businesses.data.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
@@ -181,7 +183,7 @@ export function TrackerNew() {
         </div>
         <ErrorNote error={save.error} />
         <div className="flex gap-2">
-          <Button type="submit" disabled={!ready || save.isPending}>{save.isPending ? "Saving..." : <>Save &amp; run scan</>}</Button>
+          <Button type="submit" disabled={!ready || pricing || save.isPending}>{save.isPending ? "Saving..." : <>Save &amp; run scan</>}</Button>
           <Button type="button" variant="outline" disabled={!ready || save.isPending} onClick={() => save.mutate(false)}>Save only</Button>
         </div>
       </form>

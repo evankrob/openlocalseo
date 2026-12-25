@@ -1,9 +1,10 @@
+import { SCAN_HISTORY_LIMIT } from "@/shared/limits";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useOutletContext, useParams } from "react-router-dom";
 import { EMPTY_OVERRIDES, NO_EXCLUSION, SERVICE_AREA_BUFFER_M, setCellOverride, type Exclusion, type SkipOverrides } from "@/shared/skip/plan";
 import { SHORE_TOLERANCE_M } from "@/shared/skip/water";
-import { del, get, patch, post } from "../lib/api";
+import { del, get, isUnanswered, patch, post } from "../lib/api";
 import { cn } from "../lib/cn";
 import { chargeLabel, endOfLocalDay, fmtDateTime, fmtDateUtc, fmtNum, fmtPct, fmtRadius, fmtUsd, scanBreakdown } from "../lib/format";
 import type { Me, PointResults, ScanDetail, ScanListItem, ScanQuote, ScanViewData, ServiceAreaOverview, SkipPreview, TrackerSummary } from "../lib/types";
@@ -88,7 +89,7 @@ export function TrackerDetail() {
   const completed = useMemo(() => (scans.data ?? []).filter((s) => s.status === "completed"), [scans.data]);
   const latest = completed[0];
 
-  const refresh = () => { qc.invalidateQueries({ queryKey: ["tracker", id] }); qc.invalidateQueries({ queryKey: ["trackers"] }); };
+  const refresh = () => { qc.invalidateQueries({ queryKey: ["trackers"] }); return qc.invalidateQueries({ queryKey: ["tracker", id] }); };
   const hosted = me.config.billingMode === "hosted";
   const gridSize = tracker.data?.gridSize;
   const queueMode = tracker.data?.queueMode;
@@ -99,17 +100,21 @@ export function TrackerDetail() {
     queryFn: () => get<SkipPreview>(`/trackers/${id}/skip-plan`),
     enabled: gridSize !== undefined && queueMode !== undefined && !tracker.data?.business.isDemo,
     staleTime: 60_000,
+    // Without a quote the Run button stays off, so keep asking.
+    refetchInterval: (query) => (query.state.status === "error" ? 15_000 : false),
     select: (plan): ScanQuote => plan.quote,
   });
   const usage = useQuery({ queryKey: ["usage"], queryFn: () => get<{ credits: { balance: number } | null }>("/usage"), enabled: hosted });
   // The quote the user sees is also the approved ceiling, so the charge cannot be higher.
   const run = useMutation({
-    mutationFn: (maxCostUsd: number) => post(`/trackers/${id}/scans`, { maxCostUsd }),
-    onSuccess: () => { refresh(); qc.invalidateQueries({ queryKey: ["usage"] }); },
+    // The newest scan on this page goes along: if there is a newer one, the server starts (and charges) nothing.
+    mutationFn: (maxCostUsd: number) => post(`/trackers/${id}/scans`, { maxCostUsd, lastSeenScanId: scans.data?.[0]?.id ?? null }),
+    // After a failure too: a lost answer may have started the scan. The button stays off until the list is fresh.
+    onSettled: () => { qc.invalidateQueries({ queryKey: ["usage"] }); return refresh(); },
   });
 
   if (tracker.isLoading) return <Spinner />;
-  if (!tracker.data) return <ErrorNote error={tracker.error ?? new Error("Tracker not found")} />;
+  if (!tracker.data) return <LoadError what="this grid" error={tracker.error} onRetry={() => tracker.refetch()} />;
   const t = tracker.data;
   const demo = t.business.isDemo;
   const q = quote.data;
@@ -122,7 +127,7 @@ export function TrackerDetail() {
         description={`${t.gridSize}x${t.gridSize} grid, ${fmtRadius(t.radiusKm, t.radiusUnit)} radius, ${t.searchType === "maps" ? "Google Maps" : "Local Finder"}, ${t.queueMode} queue`}
         actions={demo ? undefined :
           <div className="flex w-full flex-col gap-1.5 sm:w-auto sm:items-end" data-testid="run-scan">
-            <Button className="max-w-full whitespace-normal" disabled={!!active || run.isPending || !q} onClick={() => q && run.mutate(q.chargedUsd)}>
+            <Button className="max-w-full whitespace-normal" disabled={!!active || run.isPending || !q || !scans.data} onClick={() => q && run.mutate(q.chargedUsd)}>
               {active ? "Scan running" : q ? `Run scan now · ${chargeLabel(q, me.config.billingMode)}` : "Run scan now"}
             </Button>
             <p className="max-w-sm text-xs text-muted-foreground sm:text-right" data-testid="run-scan-estimate">
@@ -137,7 +142,8 @@ export function TrackerDetail() {
       {scanError && scans.data?.length === 0 && !run.isSuccess && !run.error && (
         <Card role="alert" className="border-destructive/40 px-5 py-3 text-sm"><strong>Your grid is saved, but its first scan did not start.</strong> {scanError} Use &ldquo;Run scan now&rdquo; to try again; there is no need to create the grid again.</Card>
       )}
-      <ErrorNote error={run.error} />
+      {/* No answer, but the scan is running: it did start. */}
+      <ErrorNote error={active && isUnanswered(run.error) ? null : run.error} />
       {active && <ScanProgress scanId={active.id} onDone={refresh} />}
       {!active && scans.data?.[0]?.status === "failed" && (
         <Card className="border-destructive/40 px-5 py-3 text-sm"><Badge tone="danger" className="mr-2">Last scan failed</Badge>{scans.data[0].error}</Card>
@@ -199,6 +205,7 @@ function History({ scans }: { scans: ScanListItem[] }) {
             </tbody>
           </Table>
         )}
+        {scans.length >= SCAN_HISTORY_LIMIT && <p className="px-5 py-3 text-xs text-muted-foreground">Showing the newest {scans.length} scans. Older ones are kept but not listed here.</p>}
       </Card>
     </div>
   );
@@ -390,7 +397,7 @@ function Schedule({ tracker, onSaved, onArchived, hosted, admin }: { tracker: Tr
   return (
     <Card>
       <CardHeader title="Schedule" description="Run a scan by itself once a month. The Standard queue is the cheapest and fine for scheduled scans." />
-      <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-3" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+      <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-3" onSubmit={(e) => { e.preventDefault(); if (!save.isPending) save.mutate(); }}>
         <Field group label="Monthly scan"><label className="flex min-h-11 items-center gap-2 text-sm md:min-h-9"><input type="checkbox" checked={monthly} onChange={(e) => setMonthly(e.target.checked)} /> Enabled</label></Field>
         <Field label="Day of month"><Select disabled={!monthly} value={day} onChange={(e) => setDay(Number(e.target.value))}>{Array.from({ length: 28 }, (_, i) => i + 1).map((d) => <option key={d}>{d}</option>)}</Select></Field>
         <Field label="Queue"><Select value={queue} onChange={(e) => setQueue(e.target.value as typeof queue)}><option value="standard">Standard</option><option value="priority">Priority</option><option value="live">Live</option></Select></Field>
@@ -400,7 +407,7 @@ function Schedule({ tracker, onSaved, onArchived, hosted, admin }: { tracker: Tr
           <div className="flex flex-wrap items-center gap-2">
             <Button type="submit" disabled={save.isPending}>Save</Button>
             <span role="status" className="text-sm text-success empty:hidden">{saved ? "Saved" : null}</span>
-            {admin && <Button type="button" variant="destructive" onClick={() => { if (confirm("Delete this tracker? Its scans are kept but it stops appearing.")) archive.mutate(); }}>Delete tracker</Button>}
+            {admin && <Button type="button" variant="destructive" disabled={archive.isPending} onClick={() => { if (confirm("Delete this tracker? Its scans are kept but it stops appearing.")) archive.mutate(); }}>Delete tracker</Button>}
           </div>
         </div>
       </form>

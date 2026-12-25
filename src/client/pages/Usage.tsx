@@ -1,3 +1,4 @@
+import { RECENT_CALLS_LIMIT } from "@/shared/limits";
 import { useQuery } from "@tanstack/react-query";
 import { useOutletContext } from "react-router-dom";
 import { get } from "../lib/api";
@@ -37,6 +38,7 @@ export function UsagePage() {
             ))}</tbody>
           </Table>
         )}
+        {u.recentCalls.length >= RECENT_CALLS_LIMIT && <p className="px-5 py-3 text-xs text-muted-foreground">Showing the newest {u.recentCalls.length} calls. The totals above count every call.</p>}
       </Card>
       {u.credits && (
         <Card>

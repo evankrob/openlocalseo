@@ -5,7 +5,7 @@ import { fmtDateTime, fmtUsd } from "../lib/format";
 import type { ScanDetail } from "../lib/types";
 import { DemoBadge, DemoNotice } from "../components/Demo";
 import { ScanView, OtherListingsNote } from "../components/ScanView";
-import { Badge, ErrorNote, Spinner } from "../components/ui";
+import { Badge, ErrorNote, LoadError, Spinner } from "../components/ui";
 import { statusTone } from "./Dashboard";
 import { PageHeader } from "./shell";
 import { loadScanPoint, toViewData } from "./TrackerDetail";
@@ -18,7 +18,7 @@ export function ScanPage() {
     refetchInterval: (query) => (query.state.data && ["queued", "posting", "polling"].includes(query.state.data.scan.status) ? 3000 : false),
   });
   if (q.isLoading) return <Spinner />;
-  if (!q.data) return <ErrorNote error={q.error} />;
+  if (!q.data) return <LoadError what="this scan" error={q.error} onRetry={() => q.refetch()} />;
   const { scan, business } = q.data;
   return (
     <>

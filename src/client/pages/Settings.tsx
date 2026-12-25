@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
-import { useOutletContext } from "react-router-dom";
+import { useState } from "react";
+import { Link, useOutletContext } from "react-router-dom";
 import { del, get, post, put } from "../lib/api";
-import { fmtDateTime, fmtUsd } from "../lib/format";
-import type { AlertSettings, FailedJobs, Me } from "../lib/types";
+import { chargeLabel, fmtDateTime, fmtUsd } from "../lib/format";
+import type { AlertSettings, FailedJob, FailedJobs, Me, SkipPreview } from "../lib/types";
+import { useEdits } from "../lib/use-edits";
 import { Button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, LoadError, Spinner, Table, Td, Textarea, Th } from "../components/ui";
 import { PageHeader } from "./shell";
 
@@ -19,7 +20,7 @@ export function Settings() {
       {admin ? (
         <>
           <AlertSettingsCard />
-          <FailedJobsCard />
+          <FailedJobsCard billingMode={me.config.billingMode} />
           <BrandingCard />
           <KeysCard />
         </>
@@ -51,21 +52,21 @@ const THRESHOLDS = [
 function AlertSettingsCard() {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["alert-settings"], queryFn: () => get<AlertSettings>("/alert-settings") });
-  const [f, setF] = useState<AlertSettings | null>(null);
-  useEffect(() => { if (q.data) setF(q.data); }, [q.data]);
+  const form = useEdits(q.data);
+  const f = form.values;
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: (_sent: Partial<AlertSettings>) => {
       const { webhookConfigured: _configured, ...values } = f!;
       return put("/alert-settings", { ...values, webhookUrl: f!.webhookUrl ?? "" });
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["alert-settings"] }),
+    onSuccess: async (_, sent) => { await qc.invalidateQueries({ queryKey: ["alert-settings"] }); form.saved(sent); },
   });
   if (!f) return <PendingCard title="Rank-drop alerts" what="alert settings" q={q} />;
-  const set = <K extends keyof AlertSettings>(k: K, v: AlertSettings[K]) => { save.reset(); setF({ ...f, [k]: v }); };
+  const set = <K extends keyof AlertSettings>(k: K, v: AlertSettings[K]) => { if (!save.isPending) save.reset(); form.set(k, v); };
   return (
     <Card>
       <CardHeader title="Rank-drop alerts" description="After each scan, compare with the previous scan of the same tracker (same grid, radius, zoom, search type and keyword) and flag a meaningful drop." />
-      <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+      <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); if (!save.isPending) save.mutate(form.edits); }}>
         <label className="flex min-h-11 items-center gap-2 text-sm md:col-span-2 md:min-h-0"><input type="checkbox" checked={f.enabled} onChange={(e) => set("enabled", e.target.checked)} /> Alerts on</label>
         {THRESHOLDS.map(({ key, label, hint, max }) => (
           <Field key={key} label={label} hint={hint}>
@@ -76,24 +77,19 @@ function AlertSettingsCard() {
         <Field className="md:col-span-2" label="Webhook URL (optional)" hint="Slack-compatible incoming webhook (https). Receives a short text message for each new alert. Leave empty to turn off.">
           <Input type="url" value={f.webhookUrl ?? ""} onChange={(e) => set("webhookUrl", e.target.value)} placeholder="https://hooks.slack.com/services/..." />
         </Field>
-        <div className="md:col-span-2 space-y-2"><ErrorNote error={save.error} /><Button type="submit" disabled={save.isPending}>{save.isSuccess ? "Saved" : "Save alert settings"}</Button></div>
+        <div className="md:col-span-2 space-y-2"><ErrorNote error={save.error} /><Button type="submit" disabled={save.isPending}>{save.isSuccess && !form.dirty ? "Saved" : "Save alert settings"}</Button></div>
       </form>
     </Card>
   );
 }
 
-function FailedJobsCard() {
-  const qc = useQueryClient();
+function FailedJobsCard({ billingMode }: { billingMode: "byok" | "hosted" }) {
   const q = useQuery({ queryKey: ["failed-jobs"], queryFn: () => get<FailedJobs>("/ops/failed-jobs") });
-  const retry = useMutation({
-    mutationFn: (scanId: string) => post(`/scans/${scanId}/retry`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["failed-jobs"] }),
-  });
   const jobs = q.data?.jobs ?? [];
   return (
     <Card>
       <CardHeader title="Failed jobs" description="Scans and Google profile refreshes that failed in the last 30 days. Held credits are returned automatically. Retrying starts a new scan with a fresh cost estimate; it never reuses the failed scan's DataForSEO tasks." />
-      <div className="px-5 pb-1 pt-3"><ErrorNote error={q.error ?? retry.error} /></div>
+      <div className="px-5 pb-1 pt-3"><ErrorNote error={q.error} /></div>
       {!q.data ? (q.isLoading ? <div className="p-5"><Spinner /></div> : null) : jobs.length === 0 ? (
         <EmptyState title="No failed jobs" />
       ) : (
@@ -107,39 +103,61 @@ function FailedJobsCard() {
                 <Td className="whitespace-nowrap tabular-nums">{fmtUsd(j.costUsd)}{j.billedCredits > 0 && <div className="text-xs text-muted-foreground">{j.billedCredits} credits</div>}</Td>
                 <Td className="whitespace-nowrap text-xs">{fmtDateTime(j.createdAt)}</Td>
                 <Td className="whitespace-nowrap text-right">
-                  {j.kind === "scan" && <Button size="sm" variant="outline" disabled={retry.isPending} onClick={() => retry.mutate(j.id)}>Retry</Button>}
+                  <RetryJob job={j} billingMode={billingMode} />
                 </Td>
               </tr>
             ))}
           </tbody>
         </Table>
       )}
+      {q.data?.more && <p className="px-5 py-3 text-xs text-muted-foreground">Showing the newest {jobs.length}. Older failures are in each grid&rsquo;s scan history.</p>}
     </Card>
+  );
+}
+
+/** A retry is a new paid scan, so the first press shows what it costs and the second one starts it. */
+function RetryJob({ job, billingMode }: { job: FailedJob; billingMode: "byok" | "hosted" }) {
+  const qc = useQueryClient();
+  const [asked, setAsked] = useState(false);
+  const quote = useQuery({ queryKey: ["tracker", job.trackerId, "skip-plan"], queryFn: () => get<SkipPreview>(`/trackers/${job.trackerId}/skip-plan`), enabled: asked, select: (plan) => plan.quote });
+  const retry = useMutation({
+    mutationFn: (maxCostUsd: number) => post(`/scans/${job.id}/retry`, { maxCostUsd }),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["failed-jobs"] }),
+  });
+  if (job.kind !== "scan" || !job.trackerId) return null;
+  const grid = <Link className="text-primary underline" to={`/trackers/${job.trackerId}`}>Open grid</Link>;
+  if (job.superseded) return <span className="text-xs text-muted-foreground">Scanned again since. {grid}</span>;
+  return (
+    <div className="space-y-1">
+      {!asked ? <Button size="sm" variant="outline" onClick={() => setAsked(true)}>Retry</Button>
+        : <Button size="sm" disabled={!quote.data || retry.isPending} onClick={() => quote.data && retry.mutate(quote.data.chargedUsd)}>{quote.data ? `Start new scan · ${chargeLabel(quote.data, billingMode)}` : "Getting the cost..."}</Button>}
+      <ErrorNote error={retry.error ?? quote.error} />
+    </div>
   );
 }
 
 function BrandingCard() {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["branding"], queryFn: () => get<Branding>("/branding") });
-  const [f, setF] = useState<Branding | null>(null);
-  useEffect(() => { if (q.data) setF(q.data); }, [q.data]);
+  const form = useEdits(q.data);
+  const f = form.values;
   const save = useMutation({
-    mutationFn: () => put("/branding", { brandName: f!.brandName ?? "", logoUrl: f!.logoUrl ?? "", primaryColor: f!.primaryColor || null, footerText: f!.footerText ?? "", contactUrl: f!.contactUrl ?? "", hideAttribution: f!.hideAttribution }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["branding"] }),
+    mutationFn: (_sent: Partial<Branding>) => put("/branding", { brandName: f!.brandName ?? "", logoUrl: f!.logoUrl ?? "", primaryColor: f!.primaryColor || null, footerText: f!.footerText ?? "", contactUrl: f!.contactUrl ?? "", hideAttribution: f!.hideAttribution }),
+    onSuccess: async (_, sent) => { await qc.invalidateQueries({ queryKey: ["branding"] }); form.saved(sent); },
   });
   if (!f) return <PendingCard title="Client report branding" what="branding" q={q} />;
-  const set = <K extends keyof Branding>(k: K, v: Branding[K]) => { save.reset(); setF({ ...f, [k]: v }); };
+  const set = <K extends keyof Branding>(k: K, v: Branding[K]) => { if (!save.isPending) save.reset(); form.set(k, v); };
   return (
     <Card>
       <CardHeader title="Client report branding" description="Shown on shared report links: your name, logo and colour instead of ours." />
-      <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
+      <form className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); if (!save.isPending) save.mutate(form.edits); }}>
         <Field label="Brand name"><Input value={f.brandName ?? ""} onChange={(e) => set("brandName", e.target.value)} placeholder="Your agency" /></Field>
         <Field label="Accent colour" hint="Hex, e.g. #0f766e"><div className="flex gap-2"><Input pattern="#[0-9a-fA-F]{6}" title="A colour like #0f766e" value={f.primaryColor ?? ""} onChange={(e) => set("primaryColor", e.target.value)} placeholder="#0f766e" /><input type="color" aria-label="Pick colour" className="h-11 w-14 shrink-0 rounded md:h-9 md:w-12 border border-input" value={/^#[0-9a-f]{6}$/i.test(f.primaryColor ?? "") ? f.primaryColor! : "#1f6feb"} onChange={(e) => set("primaryColor", e.target.value)} /></div></Field>
         <Field label="Logo URL" hint="Public https image."><Input value={f.logoUrl ?? ""} onChange={(e) => set("logoUrl", e.target.value)} placeholder="https://..." /></Field>
         <Field label="Contact link"><Input value={f.contactUrl ?? ""} onChange={(e) => set("contactUrl", e.target.value)} placeholder="https://..." /></Field>
         <Field className="md:col-span-2" label="Footer text"><Textarea value={f.footerText ?? ""} onChange={(e) => set("footerText", e.target.value)} /></Field>
         <label className="flex min-h-11 items-center gap-2 text-sm md:col-span-2 md:min-h-0"><input type="checkbox" checked={f.hideAttribution} onChange={(e) => set("hideAttribution", e.target.checked)} /> Hide the &ldquo;Powered by OpenLocalSEO&rdquo; line</label>
-        <div className="md:col-span-2 space-y-2"><ErrorNote error={save.error} /><Button type="submit" disabled={save.isPending}>{save.isSuccess ? "Saved" : "Save branding"}</Button></div>
+        <div className="md:col-span-2 space-y-2"><ErrorNote error={save.error} /><Button type="submit" disabled={save.isPending}>{save.isSuccess && !form.dirty ? "Saved" : "Save branding"}</Button></div>
       </form>
     </Card>
   );

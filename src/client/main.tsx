@@ -16,7 +16,14 @@ import { TrackerDetail } from "./pages/TrackerDetail";
 import { TrackerNew } from "./pages/TrackerNew";
 import { UsagePage } from "./pages/Usage";
 
-const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 5_000, refetchOnWindowFocus: false } } });
+const queryClient = new QueryClient({
+  defaultOptions: {
+    // "always": offline, a request fails and says so. The default holds it back without a word, then
+    // sends it when the connection returns, which for "Run scan" means paying for a forgotten press.
+    queries: { staleTime: 5_000, refetchOnWindowFocus: false, networkMode: "always" },
+    mutations: { networkMode: "always" },
+  },
+});
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

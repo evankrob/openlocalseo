@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { Link } from "react-router-dom";
+import { useRef, useState } from "react";
+import { Link, useOutletContext } from "react-router-dom";
 import { del, get, post } from "../lib/api";
+import type { Me } from "../lib/types";
 import { DemoBadge, DemoBanner, LoadDemoButton } from "../components/Demo";
 import { Button, ButtonLink, Card, CardHeader, EmptyState, ErrorNote, LoadError, Spinner, Field, Input, Select, Table, Td, Th } from "../components/ui";
 import { PageHeader } from "./shell";
@@ -10,6 +11,7 @@ type Business = { id: string; name: string; businessType: "storefront" | "servic
 type Geo = { display_name: string; lat: string; lon: string };
 
 export function Businesses() {
+  const admin = useOutletContext<Me>().workspace.role !== "member";
   const qc = useQueryClient();
   const list = useQuery({ queryKey: ["businesses"], queryFn: () => get<Business[]>("/businesses") });
   const [form, setForm] = useState({ name: "", placeId: "", domain: "", category: "", address: "", lat: "", lng: "" });
@@ -21,15 +23,19 @@ export function Businesses() {
   const [geoNote, setGeoNote] = useState<string | null>(null);
   // Coordinates came from a picked address, so they go stale when the address is edited.
   const [picked, setPicked] = useState(false);
+  // The address being looked up. An answer for one that has been edited since is dropped.
+  const searching = useRef<string | null>(null);
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement>) => {
     const { value } = e.target;
     setForm((f) => ({ ...f, [k]: value, ...(k === "address" && picked ? { lat: "", lng: "" } : {}) }));
-    if (k === "address") { setPicked(false); setGeoNote(null); }
+    if (k === "address") { searching.current = null; setGeoBusy(false); setGeo([]); setPicked(false); setGeoNote(null); }
     if (k === "address" || k === "placeId") setNeedOne(false);
   };
 
+  const latest = useRef(form);
+  latest.current = form;
   const create = useMutation({
-    mutationFn: (_name: string) =>
+    mutationFn: (_sent: typeof form) =>
       post<{ id: string }>("/businesses", {
         name: form.name,
         placeId: form.placeId || null,
@@ -41,11 +47,14 @@ export function Businesses() {
         lng: form.lng.trim() ? Number(form.lng) : null,
         businessType,
       }),
-    onSuccess: () => {
-      setForm({ name: "", placeId: "", domain: "", category: "", address: "", lat: "", lng: "" });
-      setGeo([]);
-      setPicked(false);
-      setGeoNote(null);
+    onSuccess: (_, sent) => {
+      // Someone may have started typing the next one while this was being added.
+      if (latest.current === sent) {
+        setForm({ name: "", placeId: "", domain: "", category: "", address: "", lat: "", lng: "" });
+        setGeo([]);
+        setPicked(false);
+        setGeoNote(null);
+      }
       qc.invalidateQueries({ queryKey: ["businesses"] });
     },
   });
@@ -55,19 +64,24 @@ export function Businesses() {
   // APIs). Its usage policy allows light interactive use only.
   async function search() {
     if (!form.address.trim()) { setGeoNote("Type an address first."); return; }
+    const { address } = form;
+    searching.current = address;
+    const outdated = () => searching.current !== address;
     setGeoBusy(true);
     setGeoNote(null);
     setGeo([]);
     try {
-      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(form.address)}`);
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(address)}`, { signal: AbortSignal.timeout(15_000) });
       if (!res.ok) throw new Error(`Address search returned ${res.status}`);
       const found = (await res.json()) as Geo[];
+      if (outdated()) return;
       setGeo(found);
       if (found.length === 0) setGeoNote("No match for that address. Check the spelling, or add the city and state.");
     } catch {
+      if (outdated()) return;
       setGeoNote("Address search is not answering right now. Try again, or press Add business: the address is looked up then too.");
     } finally {
-      setGeoBusy(false);
+      if (!outdated()) setGeoBusy(false);
     }
   }
 
@@ -79,7 +93,7 @@ export function Businesses() {
         <CardHeader title="Add a business" />
         <form
           className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2"
-          onSubmit={(e) => { e.preventDefault(); if (!form.placeId.trim() && !form.address.trim()) { setNeedOne(true); return; } setNeedOne(false); create.mutate(form.name); }}
+          onSubmit={(e) => { e.preventDefault(); if (!form.placeId.trim() && !form.address.trim()) { setNeedOne(true); return; } setNeedOne(false); if (!create.isPending) create.mutate(form); }}
         >
           <Field label="Business name"><Input required value={form.name} onChange={set("name")} placeholder="Maple & Ember Coffee Roasters" /></Field>
           <Field label="Website domain" hint="Used to recognise the business in results if no place ID."><Input value={form.domain} onChange={set("domain")} placeholder="example.com" /></Field>
@@ -124,7 +138,7 @@ export function Businesses() {
             <Button type="submit" disabled={create.isPending}>{create.isPending ? "Finding location..." : "Add business"}</Button>
             {create.data && (
               <p role="status" className="rounded-lg border border-success/40 bg-success/10 px-4 py-3 text-sm">
-                <strong>{create.variables} added.</strong> Next: <Link className="font-medium underline" to={`/trackers/new?business=${create.data.id}`}>set up a grid scan</Link>.
+                <strong>{create.variables.name} added.</strong> Next: <Link className="font-medium underline" to={`/trackers/new?business=${create.data.id}`}>set up a grid scan</Link>.
               </p>
             )}
           </div>
@@ -149,7 +163,7 @@ export function Businesses() {
                   <Td><div className="flex flex-wrap gap-2 md:justify-end">
                     <ButtonLink to={`/businesses/${b.id}`} size="sm" variant="outline">{b.isDemo ? "View" : <>Profile &amp; reviews</>}</ButtonLink>
                     {!b.isDemo && <><ButtonLink to={`/trackers/new?business=${b.id}`} size="sm" variant="outline">New grid</ButtonLink>
-                    <Button size="sm" variant="ghost" onClick={() => { if (confirm(`Remove ${b.name} and its trackers? Scan history is kept but hidden.`)) remove.mutate(b.id); }}>Remove</Button></>}</div>
+                    {admin && <Button size="sm" variant="ghost" disabled={remove.isPending} onClick={() => { if (confirm(`Remove ${b.name} and its trackers? Scan history is kept but hidden.`)) remove.mutate(b.id); }}>Remove</Button>}</>}</div>
                   </Td>
                 </tr>
               ))}

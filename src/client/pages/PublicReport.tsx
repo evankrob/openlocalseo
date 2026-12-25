@@ -1,4 +1,5 @@
 // The white-label client report. No login; styled with the workspace's brand.
+import { REPORT_HISTORY_LIMIT } from "@/shared/limits";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
@@ -87,6 +88,7 @@ export function PublicReport() {
           />
         ) : <Card><EmptyState title="No completed scan yet" /></Card>}
         <TrendCharts history={r.history} />
+        {r.history.length >= REPORT_HISTORY_LIMIT && <p className="text-xs text-muted-foreground">Trends cover the newest {r.history.length} scans.</p>}
         <p className="text-xs text-muted-foreground">
           Each pin is a search as if a customer were standing at that spot, on a {r.scan?.searchType === "local_finder" ? "Google Local Finder" : "Google Maps"} results list at a fixed zoom. Rank 1 is the top result. Results can differ from what an individual sees because of personalization.
         </p>

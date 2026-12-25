@@ -41,18 +41,24 @@ export type PointUpdate = {
   error?: string | null;
 };
 
-/** Applies status/task/rank/error per point id in one statement. */
+/**
+ * Applies status/task/rank/error per point id in one statement. Only moves
+ * points that are still waiting: a late or repeated job cannot reopen or
+ * overwrite a point that is already completed or failed.
+ */
 export async function updatePoints(db: Db, updates: PointUpdate[]) {
   if (updates.length === 0) return;
-  await execRaw(db, sql`
+  await execRaw(db, updatePointsSql(updates));
+}
+
+export const updatePointsSql = (updates: PointUpdate[]) => sql`
     UPDATE scan_points SET
       status = json_extract(j.value, '$.status'),
       task_id = COALESCE(json_extract(j.value, '$.taskId'), scan_points.task_id),
       rank = json_extract(j.value, '$.rank'),
       error = json_extract(j.value, '$.error')
     FROM json_each(${JSON.stringify(updates.map((u) => ({ taskId: null, rank: null, error: null, ...u })))}) AS j
-    WHERE scan_points.id = json_extract(j.value, '$.id')`);
-}
+    WHERE scan_points.id = json_extract(j.value, '$.id') AND scan_points.status IN ('pending', 'posted')`;
 
 export type ResultInsert = {
   id: string;
@@ -70,11 +76,6 @@ export type ResultInsert = {
   phone: string | null;
   isTarget: boolean;
 };
-
-export async function insertResults(db: Db, scanId: string, rows: ResultInsert[]) {
-  if (rows.length === 0) return;
-  await execRaw(db, insertResultsSql(scanId, rows));
-}
 
 export const insertResultsSql = (scanId: string, rows: ResultInsert[]) => sql`
     INSERT INTO scan_results (id, scan_id, point_id, rank, business_key, name, place_id, cid, domain,

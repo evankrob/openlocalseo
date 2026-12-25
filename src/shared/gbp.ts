@@ -104,4 +104,8 @@ export const reviewsQuerySchema = z.object({
     .transform((v) => v === "1" || v === "true"),
 });
 
-export const gbpRefreshSchema = z.object({ maxCostUsd: z.number().positive().optional() });
+export const gbpRefreshSchema = z.object({
+  maxCostUsd: z.number().positive().optional(),
+  /** Newest snapshot the page is showing (null = none): nothing starts when there is a newer one. */
+  lastSeenSnapshotId: z.string().max(64).nullish(),
+});

@@ -1,4 +1,4 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, gt, isNull, ne } from "drizzle-orm";
 import { formatLocationCoordinate } from "@/shared/grid";
 import {
   applyMarkupUsd,
@@ -11,6 +11,7 @@ import { asScanId, type ScanId, type TrackerId, type WorkspaceId } from "@/share
 import type { AppConfig } from "../config";
 import type { Db } from "../db";
 import { businesses, scans, trackers } from "../db/schema";
+import { refundCredits } from "../billing/credits";
 import { withCreditHold } from "../billing/spend";
 import { assertNotDemo } from "../demo/guard";
 import { newId, nowIso } from "../lib";
@@ -77,6 +78,12 @@ export type CreateScanOptions = {
   trigger: "manual" | "schedule" | "mcp";
   /** Refuse to start if the estimated charge (USD) is above this. */
   maxCostUsd?: number;
+  /**
+   * The tracker's newest scan as the caller last saw it (null = none). When a
+   * newer one exists, nothing starts: the caller was about to pay again for a
+   * scan someone just ran (a lost answer, a second tab, another person).
+   */
+  lastSeenScanId?: ScanId | null;
 };
 
 const ACTIVE = ["queued", "posting", "polling"] as const;
@@ -158,6 +165,8 @@ export async function createScan(
 
   let held = false;
   try {
+    // Checked after the insert: this row now blocks other starts, so none can slip in between.
+    if (options.lastSeenScanId !== undefined) await assertNoUnseenScan(db, trackerId, scanId, options.lastSeenScanId);
     await insertPoints(
       db,
       scanId,
@@ -173,12 +182,32 @@ export async function createScan(
       },
     );
   } catch (error) {
-    // Nothing was charged yet (the hold failed): remove the half-created scan.
-    // Once the credits are held the row stays so the reaper can refund them.
-    if (!held) await db.delete(scans).where(eq(scans.id, scanId));
-    throw error;
+    // Nothing was paid yet: remove the scan, so it does not block the tracker until it times out.
+    if (!held) {
+      await db.delete(scans).where(eq(scans.id, scanId));
+      throw error;
+    }
+    const removed = await db.delete(scans).where(and(eq(scans.id, scanId), eq(scans.status, "queued"))).returning({ id: scans.id });
+    // The message got through after all and is being worked on: the scan did start.
+    if (removed.length === 0) return { scanId, quote };
+    if (quote.credits > 0) await refundCredits(db, workspaceId, quote.credits, scanId);
+    console.error("scan.queue-failed", { scanId, message: error instanceof Error ? error.message : "unknown error" });
+    throw new AppError("UPSTREAM_UNAVAILABLE", "The scan could not be started, and nothing was charged. Try again in a moment.");
   }
   return { scanId, quote };
+}
+
+async function assertNoUnseenScan(db: Db, trackerId: TrackerId, ownScanId: ScanId, lastSeen: ScanId | null) {
+  const others = and(eq(scans.trackerId, trackerId), ne(scans.id, ownScanId));
+  const [seen] = lastSeen ? await db.select({ createdAt: scans.createdAt }).from(scans).where(and(others, eq(scans.id, lastSeen))) : [];
+  const [unseen] = await db
+    .select({ id: scans.id })
+    .from(scans)
+    .where(seen ? and(others, gt(scans.createdAt, seen.createdAt)) : others)
+    .limit(1);
+  if (unseen) {
+    throw new AppError("SCAN_IN_PROGRESS", "This tracker was scanned since this page last updated, so no new scan was started. Check the latest scan first.");
+  }
 }
 
 /** Coordinate string for a grid point at the scan's fixed zoom. */

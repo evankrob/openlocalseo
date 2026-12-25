@@ -1,17 +1,25 @@
 import type { DataForSeoProvider } from "./dataforseo/types";
 import type { Geocoder } from "./geocode";
 // Businesses and trackers (saved grid configurations).
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, gte, isNull } from "drizzle-orm";
 import { toKm, validateGridInput } from "@/shared/grid";
 import { AppError } from "@/shared/errors";
 import { asBusinessId, asTrackerId, type BusinessId, type TrackerId, type WorkspaceId } from "@/shared/ids";
 import type { BusinessInput, TrackerInput, TrackerPatch } from "@/shared/schemas";
 import { EMPTY_OVERRIDES, NO_EXCLUSION, type BusinessType } from "@/shared/skip/plan";
 import type { Db } from "./db";
-import { businesses, trackers } from "./db/schema";
+import { apiCalls, businesses, trackers } from "./db/schema";
 import { assertNotDemo, assertTrackerNotDemo } from "./demo/guard";
 import { newId } from "./lib";
 import { nextMonthlyRun } from "./scans/schedule";
+
+/**
+ * An identical "create" this soon after the first is the same one sent twice: a
+ * double tap, or a retry after the answer got lost. It gets the first one's row
+ * back. A second copy would pay again (for the lookup, or for a second monthly scan).
+ */
+const REPEAT_WINDOW_MS = 10 * 60_000;
+const repeatCutoff = (now: Date) => new Date(now.getTime() - REPEAT_WINDOW_MS).toISOString();
 
 const cleanDomain = (d?: string | null) =>
   d ? d.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/.*$/, "") || null : null;
@@ -41,6 +49,8 @@ export async function resolveBusinessInput(
   input: BusinessInput,
   provider: DataForSeoProvider,
   geocode: Geocoder,
+  /** Told about the paid place lookup, so its cost is recorded. */
+  onBilled?: (billing: { path: string[]; costUsd: number }) => Promise<void>,
 ): Promise<BusinessInput & { lat: number; lng: number }> {
   if (input.lat != null && input.lng != null) return { ...input, lat: input.lat, lng: input.lng };
   if (!input.placeId && !input.address) {
@@ -48,12 +58,12 @@ export async function resolveBusinessInput(
   }
   if (input.placeId && provider.lookupPlace) {
     const found = await provider.lookupPlace(input.placeId);
+    if (found) await onBilled?.(found.billing);
     // Only trust the lookup when Google answered for the exact place ID typed;
     // a related listing's details would silently track the wrong location.
     if (found && found.place.placeId && found.place.placeId !== input.placeId) {
       console.warn("business.place-lookup-mismatch", { asked: input.placeId, got: found.place.placeId });
     } else if (found) {
-      console.log("business.place-lookup", { costUsd: found.billing.costUsd });
       const p = found.place;
       return {
         ...input,
@@ -76,6 +86,44 @@ export async function resolveBusinessInput(
       ? "We couldn't confirm that place ID on Google. Check it (it starts with ChIJ), or add the street address instead."
       : "We couldn't find that address on the map. Try adding the city and state.",
   );
+}
+
+/** Adds a business from the form: looks up what was not typed, and records what the lookup cost. */
+export async function addBusiness(
+  deps: { db: Db; provider: DataForSeoProvider },
+  workspaceId: WorkspaceId,
+  input: BusinessInput,
+  geocode: Geocoder,
+  now = new Date(),
+) {
+  const { db, provider } = deps;
+  const recent = await db
+    .select()
+    .from(businesses)
+    .where(and(eq(businesses.workspaceId, workspaceId), eq(businesses.name, input.name), isNull(businesses.archivedAt), gte(businesses.createdAt, repeatCutoff(now))));
+  const repeat = recent.find(
+    (b) =>
+      !b.isDemo &&
+      b.placeId === (input.placeId ?? null) &&
+      // Blank fields were filled in by the lookup the first time.
+      (input.address == null || b.address === input.address) &&
+      (input.lat == null || b.lat === input.lat) &&
+      (input.lng == null || b.lng === input.lng),
+  );
+  if (repeat) return repeat;
+  const resolved = await resolveBusinessInput(input, provider, geocode, async (billing) => {
+    await db.insert(apiCalls).values({
+      id: newId(),
+      workspaceId,
+      scanId: null,
+      provider: "dataforseo",
+      mode: provider.mode,
+      path: billing.path.join("/"),
+      taskCount: 1,
+      costUsd: billing.costUsd,
+    });
+  });
+  return createBusiness(db, workspaceId, resolved);
 }
 
 export async function createBusiness(db: Db, workspaceId: WorkspaceId, input: BusinessInput & { lat: number; lng: number }) {
@@ -122,8 +170,7 @@ export async function createTracker(db: Db, workspaceId: WorkspaceId, input: Tra
   const business = await getBusiness(db, workspaceId, asBusinessId(input.businessId));
   assertNotDemo(business);
   const id = asTrackerId(newId());
-  await db.insert(trackers).values({
-    id,
+  const values = {
     workspaceId,
     businessId: business.id,
     keyword: input.keyword,
@@ -144,7 +191,15 @@ export async function createTracker(db: Db, workspaceId: WorkspaceId, input: Tra
     scheduleFrequency: input.schedule.frequency,
     scheduleDay: input.schedule.day,
     nextRunAt: input.schedule.frequency === "monthly" ? nextMonthlyRun(now, input.schedule.day).toISOString() : null,
-  });
+  };
+  const recent = await db
+    .select()
+    .from(trackers)
+    .where(and(eq(trackers.businessId, business.id), eq(trackers.workspaceId, workspaceId), eq(trackers.keyword, input.keyword), isNull(trackers.archivedAt), gte(trackers.createdAt, repeatCutoff(now))));
+  const keys = Object.keys(values) as Array<keyof typeof values>;
+  const repeat = recent.find((t) => keys.every((k) => values[k] === undefined || JSON.stringify(t[k]) === JSON.stringify(values[k])));
+  if (repeat) return repeat;
+  await db.insert(trackers).values({ id, ...values });
   return getTracker(db, workspaceId, id);
 }
 

@@ -1,6 +1,6 @@
 // Google Business Profile snapshots: quoting, creation (hold credits, queue the
 // job), the opt-in monthly schedule and the tracking toggle.
-import { and, eq, isNull, lte } from "drizzle-orm";
+import { and, eq, gt, isNull, lte, ne } from "drizzle-orm";
 import { AppError } from "@/shared/errors";
 import { asBusinessId, asWorkspaceId, type BusinessId, type WorkspaceId } from "@/shared/ids";
 import {
@@ -9,6 +9,7 @@ import {
   creditsForProviderUsd,
   estimateGbpSnapshotCostUsd,
 } from "@/shared/pricing";
+import { refundCredits } from "../billing/credits";
 import { withCreditHold } from "../billing/spend";
 import { getBusiness } from "../catalog";
 import { assertNotDemo } from "../demo/guard";
@@ -43,6 +44,8 @@ export type CreateGbpSnapshotOptions = {
   trigger: "manual" | "schedule";
   /** Refuse to start if the estimated charge (USD) is above this. */
   maxCostUsd?: number;
+  /** The newest snapshot the caller has seen (null = none); see `CreateScanOptions.lastSeenScanId`. */
+  lastSeenSnapshotId?: string | null;
 };
 
 /** Day of the month monthly snapshots run on (same cadence as the default scan schedule). */
@@ -90,6 +93,8 @@ export async function createGbpSnapshot(
 
   let held = false;
   try {
+    // Checked after the insert: this row now blocks other starts, so none can slip in between.
+    if (options.lastSeenSnapshotId !== undefined) await assertNoUnseenSnapshot(db, businessId, snapshotId, options.lastSeenSnapshotId);
     await withCreditHold(
       db,
       workspaceId,
@@ -100,12 +105,35 @@ export async function createGbpSnapshot(
       },
     );
   } catch (error) {
-    // Nothing was charged yet (the hold failed): remove the half-created snapshot.
-    // Once the credits are held the row stays so the failure path can refund them.
-    if (!held) await db.delete(gbpSnapshots).where(eq(gbpSnapshots.id, snapshotId));
-    throw error;
+    // Nothing was paid yet: remove the snapshot, so it does not block the business until it times out.
+    if (!held) {
+      await db.delete(gbpSnapshots).where(eq(gbpSnapshots.id, snapshotId));
+      throw error;
+    }
+    const removed = await db
+      .delete(gbpSnapshots)
+      .where(and(eq(gbpSnapshots.id, snapshotId), eq(gbpSnapshots.status, "queued")))
+      .returning({ id: gbpSnapshots.id });
+    // The message got through after all and is being worked on: the snapshot did start.
+    if (removed.length === 0) return { snapshotId, quote };
+    if (quote.credits > 0) await refundCredits(db, workspaceId, quote.credits, snapshotId, "gbp");
+    console.error("gbp.queue-failed", { snapshotId, message: error instanceof Error ? error.message : "unknown error" });
+    throw new AppError("UPSTREAM_UNAVAILABLE", "The profile refresh could not be started, and nothing was charged. Try again in a moment.");
   }
   return { snapshotId, quote };
+}
+
+async function assertNoUnseenSnapshot(db: ProcessDeps["db"], businessId: BusinessId, ownId: string, lastSeen: string | null) {
+  const others = and(eq(gbpSnapshots.businessId, businessId), ne(gbpSnapshots.id, ownId));
+  const [seen] = lastSeen ? await db.select({ takenAt: gbpSnapshots.takenAt }).from(gbpSnapshots).where(and(others, eq(gbpSnapshots.id, lastSeen))) : [];
+  const [unseen] = await db
+    .select({ id: gbpSnapshots.id })
+    .from(gbpSnapshots)
+    .where(seen ? and(others, gt(gbpSnapshots.takenAt, seen.takenAt)) : others)
+    .limit(1);
+  if (unseen) {
+    throw new AppError("SCAN_IN_PROGRESS", "This profile was refreshed since this page last updated, so nothing new was started. Check the latest numbers first.");
+  }
 }
 
 /** Turns monthly tracking on or off. Enabling schedules the next run for the 1st; it does not spend anything now. */
@@ -146,19 +174,31 @@ export async function runDueGbpSnapshots(deps: ProcessDeps): Promise<GbpSchedule
   let started = 0;
   let failed = 0;
   for (const business of due) {
-    // Advance first, conditioned on the value we read: an overlapping cron
-    // invocation that lost the race gets no rows and skips this business.
-    const advanced = await deps.db
-      .update(businesses)
-      .set({ gbpNextRunAt: nextMonthlyRun(now, GBP_SCHEDULE_DAY).toISOString() })
-      .where(and(eq(businesses.id, business.id), eq(businesses.gbpNextRunAt, business.gbpNextRunAt!)))
-      .returning({ id: businesses.id });
+    let advanced;
+    try {
+      // Advance first, conditioned on the value we read: an overlapping cron
+      // invocation that lost the race gets no rows and skips this business.
+      advanced = await deps.db
+        .update(businesses)
+        .set({ gbpNextRunAt: nextMonthlyRun(now, GBP_SCHEDULE_DAY).toISOString() })
+        .where(and(eq(businesses.id, business.id), eq(businesses.gbpNextRunAt, business.gbpNextRunAt!)))
+        .returning({ id: businesses.id });
+    } catch (error) {
+      // Still due, so tomorrow's tick picks it up. The other businesses go on.
+      console.error("gbp.advance-failed", { businessId: business.id, error: error instanceof Error ? error.message : "unknown error" });
+      continue;
+    }
     if (advanced.length === 0) continue;
 
     try {
       await createGbpSnapshot(deps, asWorkspaceId(business.workspaceId), asBusinessId(business.id), { trigger: "schedule" });
       started++;
     } catch (error) {
+      // Someone's refresh is running right now: it is this month's snapshot, not a failure.
+      if (error instanceof AppError && error.code === "SCAN_IN_PROGRESS") {
+        console.log("gbp.schedule-already-running", { businessId: business.id });
+        continue;
+      }
       failed++;
       const reason = error instanceof AppError ? `${error.code}: ${error.message}` : "Could not start scheduled profile snapshot";
       console.warn("gbp.schedule-not-started", { businessId: business.id, reason });

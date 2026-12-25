@@ -16,7 +16,7 @@ import { getAlertSettings, listAlerts, markAlertRead, markAllAlertsRead, saveAle
 import { authenticate, requireRole } from "./auth/middleware";
 import { grantCredits } from "./billing/credits";
 import { getUsageSummary } from "./billing/usage";
-import { archiveBusiness, archiveTracker, createBusiness, resolveBusinessInput,
+import { archiveBusiness, archiveTracker, addBusiness,
   createTracker, getBusiness, getTracker, listBusinesses, setBusinessType, updateTracker } from "./catalog";
 import { getServiceAreas, replaceServiceAreas } from "./serviceareas";
 import { previewGridSkips, previewTrackerSkips } from "./scans/preview";
@@ -82,6 +82,12 @@ async function body<T>(c: { req: { json: () => Promise<unknown> } }, schema: Zod
   return schema.parse(raw);
 }
 
+/** For bodies that may be left out. A broken one is refused: ignoring it would drop a cost limit. */
+async function optionalBody<T>(c: { req: { text: () => Promise<string> } }, schema: ZodType<T>): Promise<T> {
+  const text = await c.req.text();
+  return body({ req: { json: async () => (text.trim() ? JSON.parse(text) : {}) } }, schema);
+}
+
 const hostedOnly = (deps: ProcessDeps) => {
   if (deps.config.authMode !== "hosted") throw new AppError("NOT_FOUND", "Not available in this auth mode");
 };
@@ -114,7 +120,12 @@ const param = (c: Ctx, name: string): string => {
   return value;
 };
 
-const maxCostBody = z.object({ maxCostUsd: z.number().positive().optional() });
+const startScanBody = z.object({
+  maxCostUsd: z.number().positive().optional(),
+  /** Newest scan the page is showing; see `CreateScanOptions.lastSeenScanId`. */
+  lastSeenScanId: z.string().max(64).nullish(),
+});
+const retryScanBody = startScanBody.pick({ maxCostUsd: true });
 
 /** Every route, with its access level. Registration order is derived (see `orderRoutes`). */
 export function apiRoutes(): RouteDef<AppEnv>[] {
@@ -264,8 +275,7 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       access: "session",
       handler: async (c) => {
         const deps = c.get("deps");
-        const input = await resolveBusinessInput(await body(c, businessInputSchema), deps.provider, deps.geocode ?? nominatimGeocoder);
-        return c.json(await createBusiness(deps.db, ws(c), input), 201);
+        return c.json(await addBusiness(deps, ws(c), await body(c, businessInputSchema), deps.geocode ?? nominatimGeocoder), 201);
       },
     },
     {
@@ -313,10 +323,9 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       path: "/api/businesses/:id/gbp/refresh",
       access: "session",
       handler: async (c) => {
-        const raw = await c.req.json().catch(() => ({}));
-        const input = gbpRefreshSchema.parse(raw);
+        const input = await optionalBody(c, gbpRefreshSchema);
         await throttleScans(c.get("deps"), ws(c));
-        const result = await createGbpSnapshot(c.get("deps"), ws(c), asBusinessId(param(c, "id")), { trigger: "manual", maxCostUsd: input.maxCostUsd });
+        const result = await createGbpSnapshot(c.get("deps"), ws(c), asBusinessId(param(c, "id")), { trigger: "manual", ...input });
         return c.json(result, 202);
       },
     },
@@ -423,10 +432,14 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       path: "/api/trackers/:id/scans",
       access: "session",
       handler: async (c) => {
-        const raw = await c.req.json().catch(() => ({}));
-        const input = maxCostBody.parse(raw);
+        const input = await optionalBody(c, startScanBody);
         await throttleScans(c.get("deps"), ws(c));
-        const result = await createScan(c.get("deps"), ws(c), asTrackerId(param(c, "id")), { trigger: "manual", maxCostUsd: input.maxCostUsd });
+        const { maxCostUsd, lastSeenScanId } = input;
+        const result = await createScan(c.get("deps"), ws(c), asTrackerId(param(c, "id")), {
+          trigger: "manual",
+          maxCostUsd,
+          lastSeenScanId: typeof lastSeenScanId === "string" ? asScanId(lastSeenScanId) : lastSeenScanId,
+        });
         return c.json(result, 202);
       },
     },
@@ -489,8 +502,7 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       path: "/api/scans/:id/retry",
       access: "admin",
       handler: async (c) => {
-        const raw = await c.req.json().catch(() => ({}));
-        const input = maxCostBody.parse(raw);
+        const input = await optionalBody(c, retryScanBody);
         const deps = c.get("deps");
         await throttleScans(deps, ws(c));
         return c.json(await retryScan(deps, ws(c), asScanId(param(c, "id")), { maxCostUsd: input.maxCostUsd }), 202);

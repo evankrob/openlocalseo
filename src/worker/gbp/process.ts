@@ -11,9 +11,10 @@ import { createGbpAlertsSafely } from "../alerts";
 import { chargeOverage, refundCredits } from "../billing/credits";
 import { billedProviderFor, providerScope } from "../billing/spend";
 import type { BilledProvider, ReviewsOutcome } from "../dataforseo/types";
+import { execBatch } from "../db/raw";
 import { apiCalls, businesses, gbpSnapshots, reviews } from "../db/schema";
 import { newId, nowIso } from "../lib";
-import type { GbpJob } from "../scans/jobs";
+import { ABANDONED_AFTER_SECONDS, ABANDONED_MESSAGE, type GbpJob } from "../scans/jobs";
 import type { ProcessDeps } from "../scans/process";
 import { upsertReviews } from "./sql";
 
@@ -25,7 +26,7 @@ const ACTIVE = ["queued", "running"] as const;
 export async function handleGbpJob(deps: ProcessDeps, job: GbpJob): Promise<void> {
   switch (job.type) {
     case "gbp_snapshot":
-      return handleSnapshot(deps, job.snapshotId);
+      return handleSnapshot(deps, job.snapshotId, job.check);
     case "gbp_reviews_collect":
       return handleCollect(deps, job.snapshotId, job.attempt);
   }
@@ -44,22 +45,41 @@ async function loadBusiness(deps: ProcessDeps, snapshot: SnapshotRow): Promise<B
   return row;
 }
 
-/** Records one billed call in api_calls and adds it to the snapshot's cost. */
-async function recordCall(deps: ProcessDeps, snapshot: SnapshotRow, path: string[], costUsd: number) {
-  await deps.db.insert(apiCalls).values({
-    id: newId(),
-    workspaceId: snapshot.workspaceId,
-    scanId: null,
-    provider: "dataforseo",
-    mode: deps.provider.mode,
-    path: path.join("/"),
-    taskCount: 1,
-    costUsd,
-  });
-  await deps.db
-    .update(gbpSnapshots)
-    .set({ costUsd: sql`round(${gbpSnapshots.costUsd} + ${costUsd}, 6)` })
-    .where(eq(gbpSnapshots.id, snapshot.id));
+/**
+ * Records one billed call in api_calls, adds it to the snapshot's cost and
+ * stores what the call returned, all or nothing. The call cannot be repeated,
+ * so a brief database error gets one more try.
+ */
+async function recordCall(
+  deps: ProcessDeps,
+  snapshot: SnapshotRow,
+  path: string[],
+  costUsd: number,
+  received: Partial<typeof gbpSnapshots.$inferInsert> = {},
+) {
+  const { db } = deps;
+  const statements = [
+    db.insert(apiCalls).values({
+      id: newId(),
+      workspaceId: snapshot.workspaceId,
+      scanId: null,
+      provider: "dataforseo",
+      mode: deps.provider.mode,
+      path: path.join("/"),
+      taskCount: 1,
+      costUsd,
+    }),
+    db
+      .update(gbpSnapshots)
+      .set({ ...received, costUsd: sql`round(${gbpSnapshots.costUsd} + ${costUsd}, 6)` })
+      .where(eq(gbpSnapshots.id, snapshot.id)),
+  ];
+  try {
+    await execBatch(db, statements);
+  } catch (error) {
+    console.warn("gbp.save-paid-retry", { snapshotId: snapshot.id, message: messageOf(error, "unknown error") });
+    await execBatch(db, statements);
+  }
 }
 
 /** A call DataForSEO billed even though it then failed still carries its cost. */
@@ -72,7 +92,7 @@ const messageOf = (error: unknown, fallback: string) => (error instanceof Error 
 
 // ---- snapshot: profile + reviews post -------------------------------------------
 
-async function handleSnapshot(deps: ProcessDeps, snapshotId: string) {
+async function handleSnapshot(deps: ProcessDeps, snapshotId: string, check = false) {
   const { db, queue, config } = deps;
   // Claim the snapshot; a redelivered message finds it already claimed.
   const claimed = await db
@@ -84,8 +104,14 @@ async function handleSnapshot(deps: ProcessDeps, snapshotId: string) {
     // Redelivered after the task was posted but before collection was queued:
     // finish that step. Never re-post (it would bill twice).
     const existing = await loadSnapshot(deps, snapshotId);
-    if (existing?.status === "running" && existing.reviewsTaskId) {
+    if (existing?.status !== "running") return;
+    if (existing.reviewsTaskId) {
       await queue.send({ type: "gbp_reviews_collect", snapshotId, attempt: 0 }, { delaySeconds: config.pollDelaySeconds.standard });
+    } else if (check) {
+      await failSnapshot(deps, snapshotId, ABANDONED_MESSAGE);
+    } else {
+      // Still working, or stopped partway: look again once the first delivery must be over.
+      await queue.send({ type: "gbp_snapshot", snapshotId, check: true }, { delaySeconds: ABANDONED_AFTER_SECONDS });
     }
     return;
   }
@@ -139,8 +165,7 @@ async function handleSnapshot(deps: ProcessDeps, snapshotId: string) {
     await failSnapshot(deps, snapshotId, `Submitting the reviews task failed: ${messageOf(error, "unknown error")}`);
     return;
   }
-  await recordCall(deps, snapshot, posted.billing.path, posted.billing.costUsd);
-  await db.update(gbpSnapshots).set({ reviewsTaskId: posted.taskId }).where(eq(gbpSnapshots.id, snapshotId));
+  await recordCall(deps, snapshot, posted.billing.path, posted.billing.costUsd, { reviewsTaskId: posted.taskId });
   await queue.send({ type: "gbp_reviews_collect", snapshotId, attempt: 0 }, { delaySeconds: config.pollDelaySeconds.standard });
 }
 

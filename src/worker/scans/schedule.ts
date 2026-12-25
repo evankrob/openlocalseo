@@ -6,7 +6,7 @@ import { asTrackerId, asWorkspaceId } from "@/shared/ids";
 import { scans, trackers } from "../db/schema";
 import { demoBusinessIds } from "../demo/guard";
 import { newId } from "../lib";
-import { reapStaleScans, type ProcessDeps } from "./process";
+import type { ProcessDeps } from "./process";
 import { createScan } from "./service";
 
 export const MAX_SCHEDULE_DAY = 28;
@@ -20,7 +20,7 @@ export function nextMonthlyRun(after: Date, day: number): Date {
     : new Date(Date.UTC(after.getUTCFullYear(), after.getUTCMonth() + 1, d));
 }
 
-export type ScheduleRunSummary = { started: number; failed: number; reaped: number };
+export type ScheduleRunSummary = { started: number; failed: number };
 
 export async function runDueSchedules(deps: ProcessDeps): Promise<ScheduleRunSummary> {
   const now = deps.now?.() ?? new Date();
@@ -39,19 +39,31 @@ export async function runDueSchedules(deps: ProcessDeps): Promise<ScheduleRunSum
   let started = 0;
   let failed = 0;
   for (const tracker of due) {
-    // Advance first, conditioned on the value we read: an overlapping cron
-    // invocation that lost the race gets no rows and skips this tracker.
-    const advanced = await deps.db
-      .update(trackers)
-      .set({ nextRunAt: nextMonthlyRun(now, tracker.scheduleDay).toISOString() })
-      .where(and(eq(trackers.id, tracker.id), eq(trackers.nextRunAt, tracker.nextRunAt!)))
-      .returning({ id: trackers.id });
+    let advanced;
+    try {
+      // Advance first, conditioned on the value we read: an overlapping cron
+      // invocation that lost the race gets no rows and skips this tracker.
+      advanced = await deps.db
+        .update(trackers)
+        .set({ nextRunAt: nextMonthlyRun(now, tracker.scheduleDay).toISOString() })
+        .where(and(eq(trackers.id, tracker.id), eq(trackers.nextRunAt, tracker.nextRunAt!)))
+        .returning({ id: trackers.id });
+    } catch (error) {
+      // Still due, so tomorrow's tick picks it up. The other trackers go on.
+      console.error("schedule.advance-failed", { trackerId: tracker.id, error: error instanceof Error ? error.message : "unknown error" });
+      continue;
+    }
     if (advanced.length === 0) continue;
 
     try {
       await createScan(deps, asWorkspaceId(tracker.workspaceId), asTrackerId(tracker.id), { trigger: "schedule" });
       started++;
     } catch (error) {
+      // Someone's scan of this tracker is running right now: it is this month's scan, not a failure to retry.
+      if (error instanceof AppError && error.code === "SCAN_IN_PROGRESS") {
+        console.log("schedule.already-running", { trackerId: tracker.id });
+        continue;
+      }
       failed++;
       const reason = error instanceof AppError ? `${error.code}: ${error.message}` : "Could not start scheduled scan";
       console.warn("schedule.scan-not-started", { trackerId: tracker.id, reason });
@@ -60,8 +72,7 @@ export async function runDueSchedules(deps: ProcessDeps): Promise<ScheduleRunSum
     }
   }
 
-  const reaped = await reapStaleScans(deps);
-  return { started, failed, reaped };
+  return { started, failed };
 }
 
 async function recordFailedScheduledScan(

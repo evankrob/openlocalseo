@@ -4,14 +4,18 @@ import type { Geocoder } from "../geocode";
 // "post" submits every grid point (or fans out live searches), "collect" /
 // "live" jobs fetch results for a chunk of points, and whichever job
 // finishes the last point finalizes the scan (metrics, credit settlement).
-// Every step is idempotent: queue messages can be delivered twice.
+// Every step is idempotent: queue messages can be delivered twice. Work that
+// costs money is claimed before the paid call and its result is saved together
+// with its cost, so a repeated or half-finished job never pays again.
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { computeMetrics, normalizeRank } from "@/shared/metrics";
+import type { BatchItem } from "drizzle-orm/batch";
 import { creditsForProviderUsd, roundUsd } from "@/shared/pricing";
 import { chargeOverage, refundCredits } from "../billing/credits";
 import { billedProviderFor, providerScope } from "../billing/spend";
 import { createAlertsSafely } from "../alerts";
 import type { Db } from "../db";
+import { batchRaw, execBatch } from "../db/raw";
 import { apiCalls, businesses, scanPoints, scanResults, scans, trackers } from "../db/schema";
 import type { DataForSeoProvider, LiveSearchInput, MapResult, ProviderScope } from "../dataforseo/types";
 import { MAX_TASKS_PER_POST } from "../dataforseo/types";
@@ -19,10 +23,10 @@ import { handleGbpJob } from "../gbp/process";
 import { chunk, newId, nowIso } from "../lib";
 import type { WebhookSender } from "../notify";
 import type { RateLimiter } from "../ratelimit";
-import { COLLECT_CHUNK, LIVE_CHUNK, type ScanJob } from "./jobs";
+import { ABANDONED_AFTER_SECONDS, ABANDONED_MESSAGE, COLLECT_CHUNK, LIVE_CHUNK, type ScanJob } from "./jobs";
 import { businessKey, isTargetBusiness } from "./match";
 import { pointCoordinate, type ScanDeps } from "./service";
-import { insertResults, updatePoints, type PointUpdate, type ResultInsert } from "./sql";
+import { insertResultsSql, updatePoints, updatePointsSql, type PointUpdate, type ResultInsert } from "./sql";
 
 export interface RawStore {
   put(key: string, body: string): Promise<void>;
@@ -53,11 +57,11 @@ type BusinessRow = typeof businesses.$inferSelect;
 export async function handleScanJob(deps: ProcessDeps, job: ScanJob): Promise<void> {
   switch (job.type) {
     case "post":
-      return handlePost(deps, job.scanId);
+      return handlePost(deps, job.scanId, job.check);
     case "collect":
       return handleCollect(deps, job.scanId, job.pointIds);
     case "live":
-      return handleLive(deps, job.scanId, job.pointIds);
+      return handleLive(deps, job.scanId, job.pointIds, job.check);
     case "gbp_snapshot":
     case "gbp_reviews_collect":
       return handleGbpJob(deps, job);
@@ -81,34 +85,55 @@ async function loadTarget(db: Db, trackerId: string): Promise<BusinessRow | unde
   return row?.business;
 }
 
-async function recordApiCall(
+/** Usage row plus the scan's running cost, for the same batch as what the money bought. */
+function apiCallStatements(
   deps: ProcessDeps,
   scan: ScanRow,
   path: string[],
   costUsd: number,
   taskCount: number,
-) {
-  if (costUsd <= 0 && taskCount === 0) return;
-  await deps.db.insert(apiCalls).values({
-    id: newId(),
-    workspaceId: scan.workspaceId,
-    scanId: scan.id,
-    provider: "dataforseo",
-    mode: deps.provider.mode,
-    path: path.join("/"),
-    taskCount,
-    costUsd,
-  });
-  await deps.db
-    .update(scans)
-    .set({ costUsd: sql`round(${scans.costUsd} + ${costUsd}, 6)` })
-    .where(eq(scans.id, scan.id));
+): BatchItem<"sqlite">[] {
+  if (costUsd <= 0 && taskCount === 0) return [];
+  return [
+    deps.db.insert(apiCalls).values({
+      id: newId(),
+      workspaceId: scan.workspaceId,
+      scanId: scan.id,
+      provider: "dataforseo",
+      mode: deps.provider.mode,
+      path: path.join("/"),
+      taskCount,
+      costUsd,
+    }),
+    deps.db
+      .update(scans)
+      .set({ costUsd: sql`round(${scans.costUsd} + ${costUsd}, 6)` })
+      .where(eq(scans.id, scan.id)),
+  ];
 }
+
+/**
+ * Saves what a paid call returned, all or nothing. The call cannot be repeated,
+ * so a brief database error gets one more try before the result is given up.
+ * If the first try did land and only its answer was lost, the usage row's id
+ * is taken and the second try changes nothing.
+ */
+async function savePaid(db: Db, statements: BatchItem<"sqlite">[]) {
+  if (statements.length === 0) return;
+  try {
+    await execBatch(db, statements);
+  } catch (error) {
+    console.warn("scan.save-paid-retry", { message: error instanceof Error ? error.message : "unknown error" });
+    await execBatch(db, statements);
+  }
+}
+
+type ChargedError = { billing?: { path: string[]; costUsd: number } };
 
 // ---- post ------------------------------------------------------------------
 
-async function handlePost(deps: ProcessDeps, scanId: string) {
-  const { db, queue } = deps;
+async function handlePost(deps: ProcessDeps, scanId: string, check = false) {
+  const { db } = deps;
   // Claim the scan; a redelivered message finds it already claimed.
   const claimed = await db
     .update(scans)
@@ -116,10 +141,9 @@ async function handlePost(deps: ProcessDeps, scanId: string) {
     .where(and(eq(scans.id, scanId), eq(scans.status, "queued")))
     .returning({ id: scans.id });
   if (claimed.length === 0) {
-    // Redelivered after the tasks were posted but before collection was
-    // queued: finish that step. Never re-post (it would bill twice).
+    // Redelivered while posting: finish the free steps. Never re-post (it would bill twice).
     const existing = await loadScan(db, scanId);
-    if (existing?.status === "posting") await resumeAfterPost(deps, existing);
+    if (existing?.status === "posting") await resumeAfterPost(deps, existing, check);
     return;
   }
 
@@ -132,22 +156,17 @@ async function handlePost(deps: ProcessDeps, scanId: string) {
     .orderBy(scanPoints.row, scanPoints.col);
 
   if (scan.queueMode === "live") {
-    await queue.sendBatch(
-      chunk(points, LIVE_CHUNK).map((c) => ({
-        body: { type: "live" as const, scanId, pointIds: c.map((p) => p.id) },
-      })),
-    );
-    await db.update(scans).set({ status: "polling" }).where(and(eq(scans.id, scanId), eq(scans.status, "posting")));
+    await startLive(deps, scanId, points);
     return;
   }
 
   const business = await loadTarget(db, scan.trackerId);
-  const failures: PointUpdate[] = [];
   const posted: PointUpdate[] = [];
 
   for (const group of chunk(points, MAX_TASKS_PER_POST)) {
+    let result;
     try {
-      const result = await billedProviderFor(deps, scan, business && providerScope(business)).postTasks({
+      result = await billedProviderFor(deps, scan, business && providerScope(business)).postTasks({
         keyword: scan.keyword,
         searchType: scan.searchType,
         coordinates: group.map((p) => pointCoordinate(p, scan.zoom)),
@@ -156,21 +175,30 @@ async function handlePost(deps: ProcessDeps, scanId: string) {
         depth: scan.depth,
         queue: scan.queueMode as "standard" | "priority",
       });
-      await recordApiCall(deps, scan, result.billing.path, result.billing.costUsd, group.length);
-      group.forEach((point, i) => {
-        const taskId = result.taskIds[i];
-        if (taskId) posted.push({ id: point.id, status: "posted", taskId });
-        else failures.push({ id: point.id, status: "failed", error: "Rejected by DataForSEO" });
-      });
     } catch (error) {
       // Never replayed: a failed post may still have been billed upstream.
       const message = error instanceof Error ? error.message : "Submitting tasks failed";
       console.warn("scan.post-failed", { scanId, message });
-      for (const point of group) failures.push({ id: point.id, status: "failed", error: message });
+      const charged = (error as ChargedError).billing;
+      await savePaid(db, [
+        batchRaw(db, updatePointsSql(group.map((p) => ({ id: p.id, status: "failed" as const, error: message })))),
+        ...(charged ? apiCallStatements(deps, scan, charged.path, charged.costUsd, group.length) : []),
+      ]);
+      continue;
     }
+    // Saved before the next group is posted, so stopping there cannot lose tasks already paid for.
+    const { taskIds, billing } = result;
+    const updates = group.map((point, i): PointUpdate => {
+      const taskId = taskIds[i];
+      return taskId ? { id: point.id, status: "posted", taskId } : { id: point.id, status: "failed", error: "Rejected by DataForSEO" };
+    });
+    await savePaid(db, [
+      batchRaw(db, updatePointsSql(updates)),
+      ...apiCallStatements(deps, scan, billing.path, billing.costUsd, group.length),
+    ]);
+    posted.push(...updates.filter((u) => u.status === "posted"));
   }
 
-  await updatePoints(db, [...posted, ...failures]);
   await startCollecting(deps, scan, posted.map((p) => p.id));
 }
 
@@ -185,14 +213,36 @@ async function startCollecting(deps: ProcessDeps, scan: ScanRow, postedIds: stri
       })),
     );
   }
-  await db.update(scans).set({ status: "polling" }).where(eq(scans.id, scan.id));
+  // Only from "posting": a scan that finished or was stopped meanwhile stays that way.
+  await db.update(scans).set({ status: "polling" }).where(and(eq(scans.id, scan.id), eq(scans.status, "posting")));
   await finalizeIfDone(deps, scan.id);
 }
 
-async function resumeAfterPost(deps: ProcessDeps, scan: ScanRow) {
+/** Queues the live searches. Safe to repeat: each search is claimed before it is paid for. */
+async function startLive(deps: ProcessDeps, scanId: string, points: PointRow[]) {
+  if (points.length > 0) {
+    await deps.queue.sendBatch(
+      chunk(points, LIVE_CHUNK).map((c) => ({
+        body: { type: "live" as const, scanId, pointIds: c.map((p) => p.id) },
+      })),
+    );
+  }
+  await deps.db.update(scans).set({ status: "polling" }).where(and(eq(scans.id, scanId), eq(scans.status, "posting")));
+  await finalizeIfDone(deps, scanId);
+}
+
+async function resumeAfterPost(deps: ProcessDeps, scan: ScanRow, check: boolean) {
   const points = await deps.db.select().from(scanPoints).where(eq(scanPoints.scanId, scan.id));
-  // Still-pending points mean the post itself is unfinished: leave it to the reaper.
-  if (points.some((p) => p.status === "pending")) return;
+  const pending = points.filter((p) => p.status === "pending");
+  if (scan.queueMode === "live") return startLive(deps, scan.id, pending);
+  if (pending.length > 0) {
+    // The post itself is unfinished: either the first delivery is still working on it, or it stopped.
+    if (!check) {
+      await deps.queue.send({ type: "post", scanId: scan.id, check: true }, { delaySeconds: ABANDONED_AFTER_SECONDS });
+      return;
+    }
+    await updatePoints(deps.db, pending.map((p) => ({ id: p.id, status: "failed" as const, error: ABANDONED_MESSAGE })));
+  }
   await startCollecting(deps, scan, points.filter((p) => p.status === "posted").map((p) => p.id));
 }
 
@@ -207,7 +257,8 @@ async function handleCollect(deps: ProcessDeps, scanId: string, pointIds: string
     .select()
     .from(scanPoints)
     .where(and(eq(scanPoints.scanId, scanId), inArray(scanPoints.id, pointIds), eq(scanPoints.status, "posted")));
-  if (points.length === 0) return;
+  // Already collected by an earlier delivery, which may have stopped before finishing the scan.
+  if (points.length === 0) return finalizeIfDone(deps, scanId);
   const business = (await loadTarget(db, scan.trackerId))!;
 
   const outcomes = await Promise.all(
@@ -237,7 +288,8 @@ async function handleCollect(deps: ProcessDeps, scanId: string, pointIds: string
     }
   }
 
-  await persistPointResults(deps, scan, updates, results, rawPoints);
+  await execPointResults(deps, scan, updates, results);
+  await archiveRaw(deps, scan, rawPoints);
 
   if (pending.length > 0) {
     const waitedSeconds = ((deps.now?.() ?? new Date()).getTime() - new Date(scan.createdAt).getTime()) / 1000;
@@ -258,16 +310,20 @@ async function handleCollect(deps: ProcessDeps, scanId: string, pointIds: string
 
 // ---- live -------------------------------------------------------------------
 
-async function handleLive(deps: ProcessDeps, scanId: string, pointIds: string[]) {
+async function handleLive(deps: ProcessDeps, scanId: string, pointIds: string[], check = false) {
   const { db } = deps;
   const scan = await loadScan(db, scanId);
   if (!scan || !isActive(scan)) return;
-  const points = await db
-    .select()
-    .from(scanPoints)
-    .where(and(eq(scanPoints.scanId, scanId), inArray(scanPoints.id, pointIds), eq(scanPoints.status, "pending")));
-  if (points.length === 0) return;
   const business = (await loadTarget(db, scan.trackerId))!;
+  // Claim the points before paying: the same job delivered twice finds them taken.
+  const points = check
+    ? []
+    : await db
+        .update(scanPoints)
+        .set({ status: "posted" })
+        .where(and(eq(scanPoints.scanId, scanId), inArray(scanPoints.id, pointIds), eq(scanPoints.status, "pending")))
+        .returning();
+  if (points.length === 0) return closeLive(deps, scanId, pointIds, check);
 
   let costUsd = 0;
   let billed = 0;
@@ -292,16 +348,31 @@ async function handleLive(deps: ProcessDeps, scanId: string, pointIds: string[])
         results.push(...rows);
       } catch (error) {
         // A charged-but-failed task still carries its cost.
-        const charged = (error as { billing?: { costUsd: number } }).billing;
+        const charged = (error as ChargedError).billing;
         if (charged) costUsd += charged.costUsd;
         updates.push({ id: point.id, status: "failed", error: error instanceof Error ? error.message : "Search failed" });
       }
     }),
   );
-  if (billed > 0 || costUsd > 0) {
-    await recordApiCall(deps, scan, ["v3", "serp", "google", scan.searchType, "live", "advanced"], roundUsd(costUsd), billed);
+  const path = ["v3", "serp", "google", scan.searchType, "live", "advanced"];
+  await savePaid(db, [
+    ...pointResultStatements(db, scan, updates, results),
+    ...apiCallStatements(deps, scan, path, roundUsd(costUsd), billed),
+  ]);
+  await finalizeIfDone(deps, scanId);
+}
+
+/** A live job whose points are all claimed or done: finish the scan, or look again once the claimer must be over. */
+async function closeLive(deps: ProcessDeps, scanId: string, pointIds: string[], check: boolean) {
+  const claimed = await deps.db
+    .select({ id: scanPoints.id })
+    .from(scanPoints)
+    .where(and(eq(scanPoints.scanId, scanId), inArray(scanPoints.id, pointIds), eq(scanPoints.status, "posted")));
+  if (claimed.length > 0 && !check) {
+    await deps.queue.send({ type: "live", scanId, pointIds, check: true }, { delaySeconds: ABANDONED_AFTER_SECONDS });
+    return;
   }
-  await persistPointResults(deps, scan, updates, results, []);
+  await updatePoints(deps.db, claimed.map((p) => ({ id: p.id, status: "failed" as const, error: ABANDONED_MESSAGE })));
   await finalizeIfDone(deps, scanId);
 }
 
@@ -340,19 +411,26 @@ export function interpretResults(
   return { rank: normalizeRank(rank), rows };
 }
 
-async function persistPointResults(
-  deps: ProcessDeps,
-  scan: ScanRow,
-  updates: PointUpdate[],
-  results: ResultInsert[],
-  rawPoints: unknown[],
-) {
-  // Results first, then the status flip. A retry after a crash in between sees
-  // the points still unfinished, so clear any rows written by the first attempt.
+/**
+ * One batch: the points' results and their new status. Old rows for the same
+ * points go first, so two jobs collecting the same point leave one set of rows.
+ */
+function pointResultStatements(db: Db, scan: ScanRow, updates: PointUpdate[], results: ResultInsert[]): BatchItem<"sqlite">[] {
+  if (updates.length === 0) return [];
   const touched = [...new Set(results.map((r) => r.pointId))];
-  for (const ids of chunk(touched, 50)) await deps.db.delete(scanResults).where(inArray(scanResults.pointId, ids));
-  for (const group of chunk(results, 200)) await insertResults(deps.db, scan.id, group);
-  await updatePoints(deps.db, updates);
+  return [
+    ...chunk(touched, 50).map((ids) => db.delete(scanResults).where(inArray(scanResults.pointId, ids))),
+    ...chunk(results, 200).map((group) => batchRaw(db, insertResultsSql(scan.id, group))),
+    batchRaw(db, updatePointsSql(updates)),
+  ];
+}
+
+async function execPointResults(deps: ProcessDeps, scan: ScanRow, updates: PointUpdate[], results: ResultInsert[]) {
+  const statements = pointResultStatements(deps.db, scan, updates, results);
+  if (statements.length > 0) await execBatch(deps.db, statements);
+}
+
+async function archiveRaw(deps: ProcessDeps, scan: ScanRow, rawPoints: unknown[]) {
   if (rawPoints.length > 0 && deps.raw) {
     const key = `raw/${scan.workspaceId}/${scan.id}/${newId()}.json`;
     try {

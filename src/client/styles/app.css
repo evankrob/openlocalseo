@@ -197,5 +197,14 @@ body,
   /* Browsers drop background colours by default, and here the colours are the report. */
   .rank-pin, .legend-swatch, .business-marker, .print-colors { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   .rank-map { margin-inline: auto; }
+  .print-chart .recharts-wrapper, .print-chart .recharts-surface { display: block; width: 100% !important; height: auto !important; }
+  /* A table longer than a page breaks between rows and repeats its headings (a scrolling box would not break well). */
+  .print-report .table-scroll { overflow: visible; }
+  .print-report { overflow-wrap: anywhere; }
+  .print-report .table-scroll thead { display: table-header-group; }
+  .print-report .table-scroll tr { break-inside: avoid; }
+  .print-report td:not(:nth-child(2)), .print-report th { overflow-wrap: normal; white-space: nowrap; }
+  /* A heading stays with what it introduces. */
+  h1, h2, h3, .card-header { break-after: avoid; }
   .rank-map .leaflet-control-zoom { display: none; }
 }

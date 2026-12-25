@@ -36,7 +36,7 @@ export function Card({ className, ...props }: ComponentProps<"div">) {
 }
 export function CardHeader({ title, description, actions }: { title: ReactNode; description?: ReactNode; actions?: ReactNode }) {
   return (
-    <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3 border-b border-border px-5 py-4 sm:flex-nowrap">
+    <div className="card-header flex flex-wrap items-start justify-between gap-x-4 gap-y-3 border-b border-border px-5 py-4 sm:flex-nowrap">
       <div className="min-w-0">
         <h2 className="text-base font-semibold">{title}</h2>
         {description && <p className="mt-0.5 text-sm text-muted-foreground">{description}</p>}
@@ -97,7 +97,7 @@ export const Badge = ({ tone, className, ...props }: HTMLAttributes<HTMLSpanElem
 
 /** `stack` turns each row into a block on phones, so no column or action is cut off; name the cells with Td's `label`. */
 export const Table = ({ className, stack, ...props }: TableHTMLAttributes<HTMLTableElement> & { stack?: boolean }) => (
-  <div className="overflow-x-auto">
+  <div className="table-scroll overflow-x-auto">
     <table className={cn("w-full text-left text-sm", stack && "stack-table", className)} {...props} />
   </div>
 );

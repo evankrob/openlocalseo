@@ -58,7 +58,7 @@ export function PublicReport() {
 
   return (
     <div className="h-full overflow-auto bg-background" style={accent ? ({ "--primary": accent } as React.CSSProperties) : undefined}>
-      <div className="mx-auto max-w-6xl space-y-6 p-4 md:p-8">
+      <div className="mx-auto max-w-6xl space-y-6 p-4 md:p-8 print-report">
         <header className="flex flex-wrap items-center justify-between gap-4 border-b-4 pb-4" style={{ borderColor: accent ?? "var(--primary)" }}>
           <div className="flex items-center gap-3">
             {r.branding.logoUrl && <img src={r.branding.logoUrl} alt="" className="h-10 max-w-40 object-contain" referrerPolicy="no-referrer" />}

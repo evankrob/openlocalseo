@@ -57,10 +57,14 @@ These were not reproduced in the old version.
 - Scan progress, and the reasons for skipped points, are clear.
 - Comparing two scans gives a readable summary and change grid.
 
-## Suggestions (opinion, not built)
+## Suggestions (opinion)
+
+1 to 3 are not built. 4 and 5 were built afterwards.
 
 1. **Use plain names for ATRP, ARP and SoLV in client reports.** "Average rank" and "Top 3 share" need no explaining. Best value of these.
 2. **Name Usage entries by job,** such as "Maps scan" or "Reviews refresh", instead of endpoint paths.
 3. **Draw service areas on the map.** Importing a boundary needs a GeoJSON file, which few people have.
 4. **Put the grid's map above its settings on a phone,** so the effect of each change is visible.
-5. **Offer demo data as a button.** It needs a terminal command today.
+   **Built.** The map also stays in view while you scroll the settings. Computers keep the old layout.
+5. **Offer demo data as a button.** It needed a terminal command.
+   **Built.** An empty workspace shows "Load demo data". It is marked as made up everywhere, reports included, and "Remove demo data" deletes only what it added.

@@ -118,9 +118,10 @@ export function GridPreview({
     if (fittedFor.current !== key) {
       fittedFor.current = key;
       instance.invalidateSize();
-      instance.fitBounds(bounds);
+      // No animation: leaving the page mid-zoom would run Leaflet on a removed map.
+      instance.fitBounds(bounds, { animate: false });
     } else if (!instance.getBounds().contains(bounds.getCenter())) {
-      instance.panTo([center.lat, center.lng]);
+      instance.panTo([center.lat, center.lng], { animate: false });
     }
   }, [center.lat, center.lng, size, radiusKm, plan, exclusion]);
 

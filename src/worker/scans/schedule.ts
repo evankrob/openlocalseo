@@ -1,6 +1,6 @@
 // Monthly scheduled scans. A daily Cron tick calls runDueSchedules; each
 // tracker with schedule_frequency=monthly carries its own next_run_at.
-import { and, eq, isNull, lte, notInArray } from "drizzle-orm";
+import { and, asc, eq, isNull, lte, notInArray } from "drizzle-orm";
 import { AppError } from "@/shared/errors";
 import { asTrackerId, asWorkspaceId } from "@/shared/ids";
 import { scans, trackers } from "../db/schema";
@@ -10,6 +10,11 @@ import type { ProcessDeps } from "./process";
 import { createScan } from "./service";
 
 export const MAX_SCHEDULE_DAY = 28;
+/**
+ * Most grids started by one daily tick. Each takes about 6 database calls and a Worker gets 1000 per run,
+ * so going on would fail halfway through a grid and lose its month. The rest stay due for the next tick.
+ */
+export const SCANS_PER_TICK = 100;
 
 /** First `day` of a month at 00:00 UTC strictly after `after`. Day is 1-28 so every month has it. */
 export function nextMonthlyRun(after: Date, day: number): Date {
@@ -34,7 +39,9 @@ export async function runDueSchedules(deps: ProcessDeps): Promise<ScheduleRunSum
         notInArray(trackers.businessId, demoBusinessIds(deps.db)),
         lte(trackers.nextRunAt, now.toISOString()),
       ),
-    );
+    )
+    .orderBy(asc(trackers.nextRunAt), asc(trackers.id))
+    .limit(SCANS_PER_TICK);
 
   let started = 0;
   let failed = 0;

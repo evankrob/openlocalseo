@@ -2,6 +2,7 @@ import { and, desc, eq, gte, notInArray, sql } from "drizzle-orm";
 import { first } from "@/shared/assert";
 import { creditsToUsd } from "@/shared/pricing";
 import type { Db } from "../db";
+import { RECENT_CALLS_LIMIT } from "@/shared/limits";
 import { apiCalls, creditLedger, scans, trackers } from "../db/schema";
 import { demoBusinessIds } from "../demo/guard";
 import { getBalance } from "./credits";
@@ -42,7 +43,7 @@ export async function getUsageSummary(db: Db, workspaceId: string, billingMode: 
     .from(apiCalls)
     .where(eq(apiCalls.workspaceId, workspaceId))
     .orderBy(desc(apiCalls.createdAt))
-    .limit(25);
+    .limit(RECENT_CALLS_LIMIT);
 
   const hosted = billingMode === "hosted";
   const ledger = hosted

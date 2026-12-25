@@ -105,8 +105,10 @@ describe("creating", () => {
     const again = await call("POST", "/api/trackers", settings);
     expect(again.json.id).toBe(tracker.id);
     // Anything different is a new grid, and so is the same one much later.
-    for (const change of [{ gridSize: 5 }, { keyword: "Coffee shop " }, { device: "desktop" }, { schedule: { frequency: "manual", day: 5 } }]) {
-      expect((await call("POST", "/api/trackers", { ...settings, ...change })).json.id).not.toBe(tracker.id);
+    for (const change of [{ gridSize: 5 }, { keyword: "coffee shop near me" }, { device: "desktop" }, { schedule: { frequency: "none", day: 5 } }]) {
+      const other = await call("POST", "/api/trackers", { ...settings, ...change });
+      expect(other.status, JSON.stringify(change)).toBe(201);
+      expect(other.json.id).not.toBe(tracker.id);
     }
     await h.db.update(trackers).set({ createdAt: "2026-01-01T00:00:00.000Z" }).where(eq(trackers.id, tracker.id));
     expect((await call("POST", "/api/trackers", settings)).json.id).not.toBe(tracker.id);

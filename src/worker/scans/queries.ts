@@ -3,6 +3,7 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { assignIdentities, type OverlayRow } from "@/shared/overlay";
 import { summarizeCompetitors, type CompetitorSummary, type ScanMetrics } from "@/shared/metrics";
 import { AppError } from "@/shared/errors";
+import { SCAN_HISTORY_LIMIT } from "@/shared/limits";
 import { z } from "zod";
 import type { Db } from "../db";
 import { queryRows } from "../db/raw";
@@ -54,7 +55,7 @@ const listColumns = {
 };
 
 /** Scan history for a tracker, newest first. */
-export async function listTrackerScans(db: Db, workspaceId: string, trackerId: string, limit = 120): Promise<ScanListItem[]> {
+export async function listTrackerScans(db: Db, workspaceId: string, trackerId: string, limit = SCAN_HISTORY_LIMIT): Promise<ScanListItem[]> {
   return db
     .select(listColumns)
     .from(scans)
@@ -79,7 +80,7 @@ export async function listWorkspaceScans(
     .innerJoin(businesses, eq(businesses.id, trackers.businessId))
     .where(where)
     .orderBy(desc(scans.createdAt))
-    .limit(Math.min(options.limit ?? 20, 100));
+    .limit(Math.min(Math.max(Math.floor(options.limit ?? 20), 1), 100));
 }
 
 export type TrackerSummary = {

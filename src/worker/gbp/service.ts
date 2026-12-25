@@ -1,6 +1,6 @@
 // Google Business Profile snapshots: quoting, creation (hold credits, queue the
 // job), the opt-in monthly schedule and the tracking toggle.
-import { and, eq, gt, isNull, lte, ne } from "drizzle-orm";
+import { and, asc, eq, gt, isNull, lte, ne } from "drizzle-orm";
 import { AppError } from "@/shared/errors";
 import { asBusinessId, asWorkspaceId, type BusinessId, type WorkspaceId } from "@/shared/ids";
 import {
@@ -157,6 +157,9 @@ export async function setGbpTracking(db: ProcessDeps["db"], workspaceId: Workspa
 export type GbpScheduleSummary = { started: number; failed: number };
 
 /** Cron: starts a snapshot for every opted-in business whose monthly run is due. */
+/** Most profiles started by one daily tick; the rest stay due for the next one (see SCANS_PER_TICK). */
+const SNAPSHOTS_PER_TICK = 40;
+
 export async function runDueGbpSnapshots(deps: ProcessDeps): Promise<GbpScheduleSummary> {
   const now = deps.now?.() ?? new Date();
   const due = await deps.db
@@ -169,7 +172,9 @@ export async function runDueGbpSnapshots(deps: ProcessDeps): Promise<GbpSchedule
         isNull(businesses.archivedAt),
         lte(businesses.gbpNextRunAt, now.toISOString()),
       ),
-    );
+    )
+    .orderBy(asc(businesses.gbpNextRunAt), asc(businesses.id))
+    .limit(SNAPSHOTS_PER_TICK);
 
   let started = 0;
   let failed = 0;

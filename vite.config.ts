@@ -21,8 +21,10 @@ export default defineConfig(({ mode }) => {
       },
     };
   }
+  // A separate local database for the browser tests that need an empty one.
+  const stateDir = process.env.LOCAL_STATE_DIR;
   return {
     resolve: { alias },
-    plugins: [react(), tailwindcss(), cloudflare()],
+    plugins: [react(), tailwindcss(), cloudflare(stateDir ? { persistState: { path: stateDir } } : {})],
   };
 });

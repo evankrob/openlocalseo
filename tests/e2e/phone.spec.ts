@@ -79,6 +79,37 @@ test("saves one grid when the first scan cannot start, and says so", async ({ pa
   trackerUrl = page.url();
 });
 
+test("shows the grid's map above its settings on a phone, and beside them on a computer", async ({ page }) => {
+  await page.goto("/businesses");
+  await page.getByRole("row").filter({ hasText: businessName }).getByRole("link", { name: "New grid" }).click();
+  const map = page.locator("main .leaflet-container");
+  const settings = page.getByRole("heading", { name: "Grid settings" });
+  const mapFirstInPage = async () => (await map.elementHandle())!.evaluate(
+    (el, other) => Boolean(el.compareDocumentPosition(other!) & Node.DOCUMENT_POSITION_FOLLOWING), await settings.elementHandle());
+  const top = async (l: typeof map) => (await l.boundingBox())!.y;
+  await expect(map).toBeVisible();
+  expect(await top(map)).toBeLessThan(await top(settings));
+  // Reading and Tab order match what is on screen.
+  expect(await mapFirstInPage()).toBe(true);
+
+  // The map stays in view while a setting further down changes it.
+  const dots = map.locator("path.leaflet-interactive, .leaflet-marker-icon");
+  await page.getByLabel("Grid size").fill("3");
+  const before = await dots.count();
+  await page.getByLabel("Grid size").focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(map).toBeInViewport({ ratio: 0.9 });
+  await expect(page.getByLabel("Grid size")).toBeInViewport();
+  expect(await dots.count()).toBeGreaterThan(before);
+  // The control in use is never underneath the map.
+  const mapBox = (await map.boundingBox())!;
+  expect((await page.getByLabel("Grid size").boundingBox())!.y).toBeGreaterThanOrEqual(mapBox.y + mapBox.height);
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await expect.poll(mapFirstInPage).toBe(false);
+  expect((await map.boundingBox())!.x).toBeGreaterThan((await settings.boundingBox())!.x + 200);
+});
+
 test("shows the ranking on screen when a pin is tapped, and works from the keyboard", async ({ page }) => {
   await page.goto(trackerUrl);
   await expect(page.getByText(/5 mi radius/)).toBeVisible();

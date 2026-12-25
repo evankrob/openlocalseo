@@ -5,6 +5,28 @@
 import { defineConfig, devices } from "@playwright/test";
 
 const PORT = 5199;
+const HOSTED_PORT = 5198;
+
+const server = (port: number, authMode: string, stateDir: string, resetFirst = false) => ({
+  command: `${resetFirst ? `rm -rf ${stateDir} && ` : ""}npx wrangler d1 migrations apply DB --local --persist-to ${stateDir} && npx vite dev --port ${port} --strictPort`,
+  url: `http://localhost:${port}/api/health`,
+  reuseExistingServer: !process.env.CI,
+  timeout: 120_000,
+  // Set E2E_SERVER_LOGS=1 to see the dev server's output.
+  stdout: process.env.E2E_SERVER_LOGS ? "pipe" as const : "ignore" as const,
+  stderr: process.env.E2E_SERVER_LOGS ? "pipe" as const : "ignore" as const,
+  env: {
+    AUTH_MODE: authMode,
+    BILLING_MODE: "byok",
+    DATAFORSEO_MODE: "mock",
+    // Fast, deterministic mock: tasks are ready after 1s and polled every second.
+    MOCK_STANDARD_DELAY_SECONDS: "1",
+    MOCK_PRIORITY_DELAY_SECONDS: "1",
+    POLL_INTERVAL_SECONDS: "1",
+    CLOUDFLARE_INCLUDE_PROCESS_ENV: "true",
+    LOCAL_STATE_DIR: stateDir,
+  },
+});
 
 export default defineConfig({
   testDir: "tests/e2e",
@@ -19,24 +41,11 @@ export default defineConfig({
     trace: "retain-on-failure",
     ...devices["Desktop Chrome"],
   },
-  webServer: {
+  webServer: [
     // Migrations are idempotent; the specs use unique names, so local dev data is left alone.
-    command: `npx wrangler d1 migrations apply DB --local && npx vite dev --port ${PORT} --strictPort`,
-    url: `http://localhost:${PORT}/api/health`,
-    reuseExistingServer: !process.env.CI,
-    timeout: 120_000,
-    // Set E2E_SERVER_LOGS=1 to see the dev server's output.
-    stdout: process.env.E2E_SERVER_LOGS ? "pipe" : "ignore",
-    stderr: process.env.E2E_SERVER_LOGS ? "pipe" : "ignore",
-    env: {
-      AUTH_MODE: "local_noauth",
-      BILLING_MODE: "byok",
-      DATAFORSEO_MODE: "mock",
-      // Fast, deterministic mock: tasks are ready after 1s and polled every second.
-      MOCK_STANDARD_DELAY_SECONDS: "1",
-      MOCK_PRIORITY_DELAY_SECONDS: "1",
-      POLL_INTERVAL_SECONDS: "1",
-      CLOUDFLARE_INCLUDE_PROCESS_ENV: "true",
-    },
-  },
+    server(PORT, "local_noauth", ".wrangler/state"),
+    // demo.spec.ts needs an empty workspace: it signs up test accounts here, in a database of its own
+    // that starts empty (sign-ups are rate limited, so old ones would block a rerun).
+    server(HOSTED_PORT, "hosted", ".wrangler/e2e-hosted", true),
+  ],
 });

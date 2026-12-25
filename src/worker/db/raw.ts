@@ -16,7 +16,12 @@ export async function execRaw(db: Db, query: SQL): Promise<void> {
 
 /** A raw write as a batch item: nothing runs until it is passed to `execBatch`. */
 export function batchRaw(db: Db, query: SQL): BatchItem<"sqlite"> {
-  return db.run(query) as BatchItem<"sqlite">;
+  const item = db.run(query) as BatchItem<"sqlite"> & { getQuery(): { sql: string }; stmt?: unknown };
+  // Drizzle's D1 batch binds parameters on `stmt`, which it leaves unset on raw
+  // statements, so they would fail there (libsql, in the unit tests, has no such step).
+  const { $client } = db as Db & { $client?: { prepare?(sql: string): unknown } };
+  if ($client?.prepare) item.stmt = $client.prepare(item.getQuery().sql);
+  return item;
 }
 
 /**

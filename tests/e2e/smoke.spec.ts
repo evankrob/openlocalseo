@@ -12,8 +12,7 @@ let page: Page;
 let reportUrl = "";
 const unexpectedErrors: string[] = [];
 
-/** The app's Field wraps a caption and its input in one div (labels are not associated), so find the input next to the caption. */
-const field = (caption: string) => page.getByText(caption, { exact: true }).locator("xpath=..").locator("input, select").first();
+const field = (caption: string) => page.getByLabel(caption, { exact: true });
 
 test.beforeAll(async ({ browser }) => {
   const context = await browser.newContext();
@@ -49,7 +48,7 @@ test("creates a business from a place ID", async () => {
 test("creates a tracker and runs a scan to completion", async () => {
   await page.goto("/businesses");
   const row = page.getByRole("row").filter({ hasText: businessName });
-  await row.getByRole("button", { name: "New grid" }).click();
+  await row.getByRole("link", { name: "New grid" }).click();
   await expect(page.getByRole("heading", { name: "New grid scan" })).toBeVisible();
   await field("Keyword").fill(keyword);
   await page.getByLabel("Grid size").fill("3");

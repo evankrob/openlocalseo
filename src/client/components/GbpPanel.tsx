@@ -9,7 +9,7 @@ import { Line, LineChart, ResponsiveContainer, Tooltip, YAxis } from "recharts";
 import { get, patch, post } from "../lib/api";
 import { fmtDate, fmtNum, fmtUsd } from "../lib/format";
 import type { GbpOverview, GbpQuote, ReviewPage, ReviewView } from "../lib/types";
-import { Badge, Button, Card, CardHeader, EmptyState, ErrorNote, Spinner, Stat } from "./ui";
+import { Badge, Button, Card, CardHeader, EmptyState, ErrorNote, LoadError, Spinner, Stat } from "./ui";
 
 const ACTIVE = ["queued", "running"];
 
@@ -77,7 +77,7 @@ function Reviews({ businessId }: { businessId: string }) {
     <div className="border-t border-border">
       <div className="flex items-center justify-between px-5 py-3">
         <h3 className="text-sm font-semibold">Latest reviews</h3>
-        <label className="flex items-center gap-2 text-xs">
+        <label className="flex min-h-11 items-center gap-2 text-xs md:min-h-0">
           <input type="checkbox" checked={unanswered} onChange={(e) => setUnanswered(e.target.checked)} /> Unanswered only
         </label>
       </div>
@@ -122,7 +122,7 @@ export function GbpPanel({ businessId, billingMode }: { businessId: string; bill
   });
 
   if (overview.isLoading) return <Spinner />;
-  if (!overview.data) return <ErrorNote error={overview.error} />;
+  if (!overview.data) return <LoadError what="the Google profile" error={overview.error} onRetry={() => overview.refetch()} />;
   const { business, latest, change, attempt, history, quote } = overview.data;
   const running = attempt !== null && ACTIVE.includes(attempt.status);
   const hasPlaceId = Boolean(business.placeId);
@@ -154,7 +154,7 @@ export function GbpPanel({ businessId, billingMode }: { businessId: string; bill
         {attempt?.status === "failed" && <ErrorNote error={new Error(`Last refresh failed: ${attempt.error ?? "unknown error"}`)} />}
 
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-4 py-3">
-          <label className="flex items-center gap-2 text-sm font-medium">
+          <label className="flex min-h-11 items-center gap-2 text-sm font-medium md:min-h-0">
             <input type="checkbox" checked={business.gbpTracking} disabled={!hasPlaceId || toggle.isPending} onChange={(e) => toggle.mutate(e.target.checked)} />
             Track monthly
           </label>

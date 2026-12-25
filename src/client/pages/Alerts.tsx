@@ -4,7 +4,7 @@ import type { AlertMetricsSide } from "@/shared/alerts";
 import { get, post } from "../lib/api";
 import { fmtDateTime, fmtNum, fmtPct } from "../lib/format";
 import type { AlertList, AlertListItem } from "../lib/types";
-import { Badge, Button, Card, EmptyState, ErrorNote, Spinner, Table, Td, Th } from "../components/ui";
+import { Badge, Button, ButtonLink, Card, EmptyState, ErrorNote, LoadError, Spinner, Table, Td, Th } from "../components/ui";
 import { PageHeader } from "./shell";
 
 export const ALERTS_KEY = ["alerts"] as const;
@@ -92,14 +92,15 @@ export function AlertsPage() {
         description="Raised when a scan finishes noticeably worse than the previous one for the same tracker, or when a tracked Google profile's rating drops or a low-star review arrives."
         actions={<Button variant="outline" disabled={!data?.unreadCount || markAll.isPending} onClick={() => markAll.mutate()}>Mark all read</Button>}
       />
-      <ErrorNote error={q.error ?? markRead.error ?? markAll.error} />
+      <ErrorNote error={markRead.error ?? markAll.error} />
+      {q.error && <LoadError what="alerts" error={q.error} onRetry={() => q.refetch()} />}
       {q.isLoading && <Spinner />}
       {data && (
         <Card>
           {data.alerts.length === 0 ? (
             <EmptyState title="No alerts">A drop in ATRP, SoLV or found points between two scans of the same tracker will show up here. Thresholds are in <Link className="text-primary underline" to="/settings">Settings</Link>.</EmptyState>
           ) : (
-            <Table>
+            <Table stack>
               <thead><tr><Th>Alert</Th><Th>Tracker</Th><Th>Before &rarr; after</Th><Th>When</Th><Th /></tr></thead>
               <tbody>
                 {data.alerts.map((a) => (
@@ -117,10 +118,10 @@ export function AlertsPage() {
                       <Link className="font-medium hover:underline" to={target(a).to}>{a.businessName}</Link>
                       <div className="text-xs text-muted-foreground">{target(a).sub}</div>
                     </Td>
-                    <Td className="text-sm"><Metrics alert={a} /></Td>
+                    <Td className="text-sm [overflow-wrap:anywhere]"><Metrics alert={a} /></Td>
                     <Td className="whitespace-nowrap text-xs">{fmtDateTime(a.createdAt)}</Td>
-                    <Td className="whitespace-nowrap text-right">
-                      <Link to={target(a).view}><Button size="sm" variant="outline">{target(a).viewLabel}</Button></Link>
+                    <Td className="whitespace-nowrap md:text-right">
+                      <ButtonLink to={target(a).view} size="sm" variant="outline">{target(a).viewLabel}</ButtonLink>
                       {!a.readAt && <Button size="sm" variant="ghost" className="ml-1" disabled={markRead.isPending} onClick={() => markRead.mutate(a.id)}>Mark read</Button>}
                     </Td>
                   </tr>

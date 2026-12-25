@@ -8,7 +8,7 @@ import { isValidShape, type GeoMultiPolygon, type GeoShape } from "@/shared/skip
 import { SERVICE_AREA_BUFFER_M, SERVICE_AREA_KINDS, type BusinessType, type ServiceAreaKind } from "@/shared/skip/plan";
 import { get, patch, put } from "../lib/api";
 import type { ServiceAreaOverview } from "../lib/types";
-import { Badge, Button, Card, CardHeader, ErrorNote, Field, Input, Select, Spinner } from "./ui";
+import { Badge, Button, Card, CardHeader, ErrorNote, Field, Input, LoadError, Select, Spinner } from "./ui";
 
 /** Pulls one Polygon/MultiPolygon out of a GeoJSON geometry, Feature or FeatureCollection. */
 export function extractShape(value: unknown): GeoShape | null {
@@ -45,7 +45,7 @@ export function ServiceAreaPanel({ businessId }: { businessId: string }) {
     onSuccess: () => { setName(""); setShape(null); refresh(); },
   });
 
-  if (!q.data) return <Card><div className="p-6"><Spinner /></div></Card>;
+  if (!q.data) return <Card><div className="p-6">{q.isLoading ? <Spinner /> : <LoadError what="the service area" error={q.error} onRetry={() => q.refetch()} />}</div></Card>;
   const o = q.data;
   // Existing entries are sent by name only: the server keeps their stored boundaries.
   const current = o.areas.map((a) => ({ name: a.name, kind: a.kind }));
@@ -117,10 +117,10 @@ export function ServiceAreaPanel({ businessId }: { businessId: string }) {
             >
               <Field label="City, ZIP or county"><Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Cary, NC" /></Field>
               <Field label="Type"><Select value={kind} onChange={(e) => setKind(e.target.value as ServiceAreaKind)}>{SERVICE_AREA_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}</Select></Field>
-              <Field className="md:col-span-2" label="Boundary (optional)" hint="A GeoJSON file with this area's Polygon or MultiPolygon, for example exported from US Census TIGER/Line. Without it the name is saved but not applied.">
-                <input type="file" accept=".json,.geojson,application/geo+json,application/json" className="text-sm" onChange={(e) => onFile(e.target.files?.[0])} />
+              <Field className="md:col-span-2" label="Boundary (optional)" htmlFor="boundary-file" hint="A GeoJSON file with this area's Polygon or MultiPolygon, for example exported from US Census TIGER/Line. Without it the name is saved but not applied.">
+                <input id="boundary-file" type="file" accept=".json,.geojson,application/geo+json,application/json" className="min-h-11 w-full text-sm md:min-h-0" onChange={(e) => onFile(e.target.files?.[0])} />
                 {shape && <p className="text-xs text-success">Boundary loaded ({shape.type === "MultiPolygon" ? shape.coordinates.length : 1} polygon).</p>}
-                {fileError && <p className="text-xs text-destructive">{fileError}</p>}
+                {fileError && <p role="alert" className="text-xs text-destructive">{fileError}</p>}
               </Field>
               <div className="md:col-span-2 space-y-2">
                 <ErrorNote error={save.error} />

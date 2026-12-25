@@ -10,7 +10,7 @@ import { cn } from "../lib/cn";
 import { fmtNum, fmtPct } from "../lib/format";
 import type { OverlayCompetitor, ScanOverlay, ScanViewData } from "../lib/types";
 import { RankLegend, RankMap, VersusLegend, type MapPoint } from "./RankMap";
-import { Badge, Button, Card, CardHeader, EmptyState, ErrorNote, Select, Spinner } from "./ui";
+import { Badge, Button, Card, CardHeader, EmptyState, ErrorNote, LoadError, Select, Spinner } from "./ui";
 
 type Mode = "rank" | "versus";
 type Choice = "pinned" | "hidden" | "default";
@@ -57,7 +57,7 @@ export function CompetitorOverlay({ scanId, data, canEdit = true }: { scanId: st
   }, [overlay, current, data.points, mode]);
 
   if (q.isLoading) return <Card className="p-6"><Spinner /></Card>;
-  if (!overlay) return <ErrorNote error={q.error} />;
+  if (!overlay) return <LoadError what="competitors" error={q.error} onRetry={() => q.refetch()} />;
 
   const header = (
     <CardHeader

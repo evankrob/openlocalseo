@@ -1,9 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { get } from "../lib/api";
-import { fmtDate, fmtNum, fmtPct } from "../lib/format";
+import { fmtDate, fmtDateUtc, fmtNum, fmtPct } from "../lib/format";
 import type { TrackerSummary } from "../lib/types";
-import { Badge, Button, Card, EmptyState, ErrorNote, Spinner } from "../components/ui";
+import { Badge, ButtonLink, Card, EmptyState, LoadError, Spinner } from "../components/ui";
 import { useAlerts } from "./Alerts";
 import { PageHeader } from "./shell";
 
@@ -22,7 +22,7 @@ export function Dashboard() {
       <PageHeader
         title="Rank grids"
         description="Where each client ranks in Google Maps, point by point across their service area."
-        actions={<Link to="/trackers/new"><Button>New grid scan</Button></Link>}
+        actions={<ButtonLink to="/trackers/new">New grid scan</ButtonLink>}
       />
       {unread > 0 && (
         <Link to="/alerts" className="block rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm hover:bg-destructive/15">
@@ -30,13 +30,12 @@ export function Dashboard() {
           {unread === 1 ? "unread alert" : "unread alerts"}: rankings dropped or a scan had data problems. Review them.
         </Link>
       )}
-      <ErrorNote error={q.error} />
+      {q.error && <LoadError what="your grids" error={q.error} onRetry={() => q.refetch()} />}
       {q.isLoading && <Spinner />}
       {q.data?.length === 0 && (
         <Card>
           <EmptyState title="No grid scans yet">
             <Link className="text-primary underline" to="/businesses">Add a business</Link>, then build a grid for a keyword.
-            <div className="mt-2">Want to see it with data first? Run <code>npm run db:seed:local</code> to load the fictional demo business.</div>
           </EmptyState>
         </Card>
       )}
@@ -45,14 +44,14 @@ export function Dashboard() {
           const done = t.lastCompleted;
           const active = t.latestScan && !["completed", "failed"].includes(t.latestScan.status);
           return (
-            <Link key={t.id} to={`/trackers/${t.id}`}>
+            <Link key={t.id} to={`/trackers/${t.id}`} className="min-w-0 rounded-xl">
               <Card className="space-y-3 p-5 transition-shadow hover:shadow-md">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="truncate font-semibold">{t.business.name}</div>
                     <div className="truncate text-sm text-muted-foreground">&ldquo;{t.keyword}&rdquo; &middot; {t.gridSize}x{t.gridSize}</div>
                   </div>
-                  {active ? <Badge tone="info">Scanning</Badge> : t.latestScan?.status === "failed" ? <Badge tone="danger">Last scan failed</Badge> : null}
+                  {active ? <Badge tone="info" className="shrink-0">Scanning</Badge> : t.latestScan?.status === "failed" ? <Badge tone="danger" className="shrink-0">Last scan failed</Badge> : null}
                 </div>
                 {done ? (
                   <div className="grid grid-cols-3 gap-2 text-sm">
@@ -65,7 +64,7 @@ export function Dashboard() {
                 )}
                 <div className="flex justify-between text-xs text-muted-foreground">
                   <span>{done ? `Scanned ${fmtDate(done.createdAt)}` : ""}</span>
-                  <span>{t.scheduleFrequency === "monthly" && t.nextRunAt ? `Next scan ${fmtDate(t.nextRunAt)}` : "Not scheduled"}</span>
+                  <span>{t.scheduleFrequency === "monthly" && t.nextRunAt ? `Next scan ${fmtDateUtc(t.nextRunAt)}` : "Not scheduled"}</span>
                 </div>
               </Card>
             </Link>

@@ -1,13 +1,13 @@
 // The white-label client report. No login; styled with the workspace's brand.
-import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
-import { get } from "../lib/api";
+import { ApiError, get } from "../lib/api";
 import { fmtDate } from "../lib/format";
 import type { CompetitorSummary, PointResults, ScanMetrics, SkipReason } from "../lib/types";
 import { ScanView } from "../components/ScanView";
 import { TrendCharts } from "../components/TrendCharts";
-import { Button, Card, EmptyState, Select, Spinner } from "../components/ui";
+import { Button, Card, EmptyState, LoadError, Select, Spinner } from "../components/ui";
 
 type Report = {
   branding: { brandName: string | null; logoUrl: string | null; primaryColor: string | null; footerText: string | null; contactUrl: string | null; hideAttribution: boolean };
@@ -35,8 +35,22 @@ export function PublicReport() {
     queryKey: ["public-report", token, scanId],
     queryFn: () => get<Report>(`/public/reports/${token}${scanId ? `?scan=${scanId}` : ""}`),
     retry: false,
+    // Keep the report on screen while another date loads.
+    placeholderData: keepPreviousData,
   });
+  // The title is what the client sees on the browser tab, and the file name of the saved PDF.
+  const title = q.data ? `Local rank report: ${q.data.business.name}${q.data.branding.brandName ? ` | ${q.data.branding.brandName}` : ""}` : null;
+  useEffect(() => {
+    if (!title) return;
+    const before = document.title;
+    document.title = title;
+    return () => { document.title = before; };
+  }, [title]);
   if (q.isLoading) return <div className="grid h-full place-items-center"><Spinner className="size-6" /></div>;
+  // Only a "not found" answer means the link is dead; anything else may work on a second try.
+  if (!q.data && !(q.error instanceof ApiError && q.error.status === 404)) {
+    return <div className="grid h-full place-items-center p-6"><LoadError what="this report" error={q.error} onRetry={() => q.refetch()} /></div>;
+  }
   if (!q.data) return <div className="grid h-full place-items-center p-6"><EmptyState title="This report is not available">The link may have expired or been turned off. Ask the sender for a new one.</EmptyState></div>;
   const r = q.data;
   const accent = r.branding.primaryColor ?? undefined;
@@ -51,8 +65,8 @@ export function PublicReport() {
           </div>
           <Button variant="outline" className="no-print" onClick={() => window.print()}>Print / save as PDF</Button>
         </header>
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Local rank report: {r.business.name}</h1>
+        <div className="[overflow-wrap:anywhere]">
+          <h1 className="text-xl md:text-2xl font-semibold tracking-tight">Local rank report: {r.business.name}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Keyword &ldquo;{r.keyword}&rdquo; &middot; {r.scan ? `scan from ${fmtDate(r.scan.createdAt)}` : "no completed scan yet"}
             {r.business.address ? ` · ${r.business.address}` : ""}
@@ -61,6 +75,7 @@ export function PublicReport() {
             <div className="no-print mt-3 max-w-xs"><Select aria-label="Choose scan date" value={r.scan?.id ?? ""} onChange={(e) => setScanId(e.target.value)}>{[...r.history].reverse().map((h) => <option key={h.id} value={h.id}>{fmtDate(h.createdAt)}</option>)}</Select></div>
           )}
         </div>
+        {q.isError && <LoadError what="that scan date" error={q.error} onRetry={() => q.refetch()} />}
         {r.scan ? (
           <ScanView
             queryKey={["public", token, r.scan.id]}

@@ -83,34 +83,38 @@ export async function resolveBusinessInput(
   throw new AppError(
     "VALIDATION_ERROR",
     input.placeId
-      ? "We couldn't confirm that place ID on Google. Check it (it starts with ChIJ), or add the street address instead."
+      ? "We couldn't confirm that place ID on Google. Check it (it starts with ChIJ), or add the street address instead (for a service-area business with a hidden address, the town or ZIP it serves)."
       : "We couldn't find that address on the map. Try adding the city and state.",
   );
 }
 
+type AddBusinessDeps = { db: Db; provider: DataForSeoProvider; now?: () => Date };
+type BusinessRow = typeof businesses.$inferSelect;
+
+const oldestFirst = (a: { createdAt: string; id: string }, b: { createdAt: string; id: string }) =>
+  a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
+
 /** Adds a business from the form: looks up what was not typed, and records what the lookup cost. */
-export async function addBusiness(
-  deps: { db: Db; provider: DataForSeoProvider },
+export async function addBusiness(deps: AddBusinessDeps, workspaceId: WorkspaceId, input: BusinessInput, geocode: Geocoder, now = deps.now?.() ?? new Date()) {
+  return (await addBusinessOnce(deps, workspaceId, input, geocode, () => findRepeatedBusinesses(deps.db, workspaceId, input, now))).business;
+}
+
+/**
+ * The one way a business is added by hand (the form and MCP create_business).
+ * `findSame` says which businesses count as this one, oldest first: it is asked
+ * before the paid lookup, after it, and after the insert, since the same request
+ * can arrive twice at once.
+ */
+export async function addBusinessOnce(
+  deps: AddBusinessDeps,
   workspaceId: WorkspaceId,
   input: BusinessInput,
   geocode: Geocoder,
-  now = new Date(),
-) {
+  findSame: () => Promise<BusinessRow[]>,
+): Promise<{ business: BusinessRow; created: boolean }> {
   const { db, provider } = deps;
-  const recent = await db
-    .select()
-    .from(businesses)
-    .where(and(eq(businesses.workspaceId, workspaceId), eq(businesses.name, input.name), isNull(businesses.archivedAt), gte(businesses.createdAt, repeatCutoff(now))));
-  const repeat = recent.find(
-    (b) =>
-      !b.isDemo &&
-      b.placeId === (input.placeId ?? null) &&
-      // Blank fields were filled in by the lookup the first time.
-      (input.address == null || b.address === input.address) &&
-      (input.lat == null || b.lat === input.lat) &&
-      (input.lng == null || b.lng === input.lng),
-  );
-  if (repeat) return repeat;
+  const [before] = await findSame();
+  if (before) return { business: before, created: false };
   const resolved = await resolveBusinessInput(input, provider, geocode, async (billing) => {
     await db.insert(apiCalls).values({
       id: newId(),
@@ -123,7 +127,33 @@ export async function addBusiness(
       costUsd: billing.costUsd,
     });
   });
-  return createBusiness(db, workspaceId, resolved);
+  const [meanwhile] = await findSame();
+  if (meanwhile) return { business: meanwhile, created: false };
+  const business = await createBusiness(db, workspaceId, resolved);
+  // Two at once can both get here: the later one steps back.
+  const [first] = await findSame();
+  if (first && first.id !== business.id) {
+    await db.delete(businesses).where(and(eq(businesses.id, business.id), eq(businesses.workspaceId, workspaceId)));
+    return { business: first, created: false };
+  }
+  return { business, created: true };
+}
+
+/** Businesses an identical request made moments ago (see REPEAT_WINDOW_MS), oldest first. */
+async function findRepeatedBusinesses(db: Db, workspaceId: WorkspaceId, input: BusinessInput, now: Date): Promise<BusinessRow[]> {
+  const recent = await db
+    .select()
+    .from(businesses)
+    .where(and(eq(businesses.workspaceId, workspaceId), eq(businesses.name, input.name), isNull(businesses.archivedAt), gte(businesses.createdAt, repeatCutoff(now))));
+  return recent.filter(
+    (b) =>
+      !b.isDemo &&
+      b.placeId === (input.placeId ?? null) &&
+      // Blank fields were filled in by the lookup the first time.
+      (input.address == null || b.address === input.address) &&
+      (input.lat == null || b.lat === input.lat) &&
+      (input.lng == null || b.lng === input.lng),
+  ).sort(oldestFirst);
 }
 
 export async function createBusiness(db: Db, workspaceId: WorkspaceId, input: BusinessInput & { lat: number; lng: number }) {
@@ -192,14 +222,22 @@ export async function createTracker(db: Db, workspaceId: WorkspaceId, input: Tra
     scheduleDay: input.schedule.day,
     nextRunAt: input.schedule.frequency === "monthly" ? nextMonthlyRun(now, input.schedule.day).toISOString() : null,
   };
-  const recent = await db
+  const keys = Object.keys(values) as Array<keyof typeof values>;
+  const findSame = async () => (await db
     .select()
     .from(trackers)
-    .where(and(eq(trackers.businessId, business.id), eq(trackers.workspaceId, workspaceId), eq(trackers.keyword, input.keyword), isNull(trackers.archivedAt), gte(trackers.createdAt, repeatCutoff(now))));
-  const keys = Object.keys(values) as Array<keyof typeof values>;
-  const repeat = recent.find((t) => keys.every((k) => values[k] === undefined || JSON.stringify(t[k]) === JSON.stringify(values[k])));
+    .where(and(eq(trackers.businessId, business.id), eq(trackers.workspaceId, workspaceId), eq(trackers.keyword, input.keyword), isNull(trackers.archivedAt), gte(trackers.createdAt, repeatCutoff(now)))))
+    .filter((t) => keys.every((k) => values[k] === undefined || JSON.stringify(t[k]) === JSON.stringify(values[k])));
+  const [repeat] = await findSame();
   if (repeat) return repeat;
   await db.insert(trackers).values({ id, ...values });
+  // The same request sent twice at once: both got past the check above, so the later one steps back.
+  const twins = await findSame();
+  const first = twins.sort(oldestFirst)[0];
+  if (first && first.id !== id) {
+    await db.delete(trackers).where(and(eq(trackers.id, id), eq(trackers.workspaceId, workspaceId)));
+    return first;
+  }
   return getTracker(db, workspaceId, id);
 }
 
@@ -259,4 +297,49 @@ export async function archiveTracker(db: Db, workspaceId: WorkspaceId, id: Track
     .update(trackers)
     .set({ archivedAt: new Date().toISOString(), scheduleFrequency: "none", nextRunAt: null })
     .where(and(eq(trackers.id, id), eq(trackers.workspaceId, workspaceId)));
+}
+
+const sameText = (a: string | null | undefined, b: string | null | undefined) =>
+  (a ?? "").trim().toLowerCase() === (b ?? "").trim().toLowerCase();
+
+/**
+ * The active businesses in this workspace that are clearly the same listing as
+ * `input`, oldest first: same Google place ID, or (with no place ID given) the same name and
+ * address. Used by MCP create_business so a retried call returns the first
+ * business instead of adding a second one (and paying for a second lookup).
+ */
+export async function findDuplicateBusinesses(
+  db: Db,
+  workspaceId: WorkspaceId,
+  input: { name: string; placeId?: string | null; address?: string | null },
+) {
+  // Demo businesses are made up: one is never the listing asked for.
+  const rows = (await listBusinesses(db, workspaceId)).filter((b) => !b.isDemo).sort(oldestFirst);
+  if (input.placeId) return rows.filter((b) => b.placeId === input.placeId);
+  if (!input.address) return [];
+  return rows.filter((b) => sameText(b.name, input.name) && sameText(b.address, input.address));
+}
+
+/** For MCP create_tracker: one grid per business and keyword, whatever its settings, also for two calls at once. */
+export async function createTrackerOnce(db: Db, workspaceId: WorkspaceId, input: TrackerInput, now = new Date()) {
+  const businessId = asBusinessId(input.businessId);
+  const existing = await findTrackerByKeyword(db, workspaceId, businessId, input.keyword);
+  if (existing) return { tracker: existing, created: false };
+  const tracker = await createTracker(db, workspaceId, input, now);
+  const first = await findTrackerByKeyword(db, workspaceId, businessId, input.keyword);
+  if (first && first.id !== tracker.id) {
+    await db.delete(trackers).where(and(eq(trackers.id, tracker.id), eq(trackers.workspaceId, workspaceId)));
+    return { tracker: first, created: false };
+  }
+  return { tracker, created: true };
+}
+
+/** An active tracker for this business with the same keyword (trimmed, case-insensitive), oldest first. */
+export async function findTrackerByKeyword(db: Db, workspaceId: WorkspaceId, businessId: BusinessId, keyword: string) {
+  const rows = await db
+    .select()
+    .from(trackers)
+    .where(and(eq(trackers.workspaceId, workspaceId), eq(trackers.businessId, businessId), isNull(trackers.archivedAt)))
+    .orderBy(trackers.createdAt, trackers.id);
+  return rows.find((t) => sameText(t.keyword, keyword)) ?? null;
 }

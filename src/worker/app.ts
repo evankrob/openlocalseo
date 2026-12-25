@@ -1,20 +1,19 @@
 import { nominatimGeocoder } from "./geocode";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
-import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { JWTVerifyGetKey } from "jose";
 import { ZodError, z, type ZodType } from "zod";
 import { alertSettingsSchema } from "@/shared/alerts";
+import { webhookSettingsSchema } from "@/shared/webhooks";
 import { ERROR_STATUS, AppError, type ErrorCode } from "@/shared/errors";
 import { GRID_MAX_SIZE, GRID_MIN_SIZE } from "@/shared/grid";
 import { gbpRefreshSchema, reviewsQuerySchema } from "@/shared/gbp";
 import { asBusinessId, asScanId, asTrackerId } from "@/shared/ids";
 import { brandingSchema, competitorChoiceSchema, businessInputSchema, businessPatchSchema, serviceAreaInputSchema, shareInputSchema, skipPreviewSchema, trackerInputSchema, trackerPatchSchema } from "@/shared/schemas";
 import { QUEUE_MODES } from "@/shared/pricing";
-import { SESSION_COOKIE, createSession, createWorkspace, deleteSession, listWorkspaces, logIn, signUp, type AuthContext } from "./auth/accounts";
+import { getWorkspace, type AuthContext } from "./auth/accounts";
 import { createApiKey, listApiKeys, revokeApiKey } from "./auth/apikeys";
 import { getAlertSettings, listAlerts, markAlertRead, markAllAlertsRead, saveAlertSettings } from "./alerts";
 import { authenticate, requireRole } from "./auth/middleware";
-import { grantCredits } from "./billing/credits";
 import { getUsageSummary } from "./billing/usage";
 import { archiveBusiness, archiveTracker, addBusiness,
   createTracker, getBusiness, getTracker, listBusinesses, setBusinessType, updateTracker } from "./catalog";
@@ -31,6 +30,9 @@ import { handleMcpRequest } from "./mcp/server";
 import { listFailedJobs, retryScan } from "./ops";
 import { buildRules, createRateLimiter, enforceRateLimit, throttleApiKey, throttleScans } from "./ratelimit";
 import { createWebhookSender } from "./notify";
+import { createSignedWebhookSender } from "./notify/signed";
+import { errorForLog } from "./lib";
+import { getWebhookSettings, saveWebhookSettings, sendTestWebhook } from "./webhooks";
 import { createShare, getBranding, getPublicPointResults, getPublicReport, listShares, revokeShare, saveBranding } from "./reports";
 import { orderRoutes, type RouteDef } from "./routes";
 import type { ProcessDeps } from "./scans/process";
@@ -49,16 +51,19 @@ export type AppOptions = {
 
 /** Production wiring: D1, the Queue binding, R2 and the configured provider. */
 export function defaultResolveDeps(env: Env, ctx?: Pick<ExecutionContext, "waitUntil">): ProcessDeps {
+  const config = loadConfig(env);
   return {
     db: createDb(env.DB),
     queue: {
       send: async (job, options) => void (await env.SCAN_QUEUE.send(job, options)),
       sendBatch: async (jobs) => void (await env.SCAN_QUEUE.sendBatch(jobs.map((j) => ({ body: j.body, delaySeconds: j.delaySeconds })))),
     },
-    config: loadConfig(env),
+    config,
     provider: createDataForSeo(env),
     scopeProvider: createScopedDataForSeo(env),
     notify: createWebhookSender(),
+    // local_noauth is loopback-only: allow an http://localhost receiver there for testing.
+    webhookSender: createSignedWebhookSender({ allowLocal: config.authMode === "local_noauth" }),
     rateLimiter: createRateLimiter({ db: createDb(env.DB), env }),
     waitUntil: ctx ? (promise) => ctx.waitUntil(promise) : undefined,
     raw: {
@@ -88,31 +93,6 @@ async function optionalBody<T>(c: { req: { text: () => Promise<string> } }, sche
   return body({ req: { json: async () => (text.trim() ? JSON.parse(text) : {}) } }, schema);
 }
 
-const hostedOnly = (deps: ProcessDeps) => {
-  if (deps.config.authMode !== "hosted") throw new AppError("NOT_FOUND", "Not available in this auth mode");
-};
-
-const startSession = async (c: Parameters<typeof setCookie>[0], db: ProcessDeps["db"], userId: string) => {
-  const { token, expires } = await createSession(db, userId);
-  setCookie(c, SESSION_COOKIE, token, {
-    httpOnly: true,
-    sameSite: "Lax",
-    secure: new URL(c.req.url).protocol === "https:",
-    path: "/",
-    expires,
-  });
-};
-
-// Per IP; signup and login share the counters (brute force, account spam).
-const authThrottle: MiddlewareHandler<AppEnv> = async (c, next) => {
-  const { rateLimiter, config } = c.get("deps");
-  const rules = buildRules(config.rateLimits);
-  const ip = clientIp(c);
-  await enforceRateLimit(rateLimiter, rules.authMinute, ip);
-  await enforceRateLimit(rateLimiter, rules.authHour, ip);
-  await next();
-};
-
 /** A path parameter of the matched route; routing guarantees it is present. */
 const param = (c: Ctx, name: string): string => {
   const value = c.req.param(name);
@@ -140,7 +120,7 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       access: "public",
       handler: (c) => {
         const { config, provider } = c.get("deps");
-        return c.json({ authMode: config.authMode, billingMode: config.billingMode, dataMode: provider.mode, markup: config.markup });
+        return c.json({ authMode: config.authMode, dataMode: provider.mode });
       },
     },
     {
@@ -165,49 +145,6 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       },
     },
 
-    // ---- hosted accounts -------------------------------------------------------
-    {
-      method: "post",
-      path: "/api/auth/signup",
-      access: "public",
-      middleware: [authThrottle],
-      handler: async (c) => {
-        const deps = c.get("deps");
-        hostedOnly(deps);
-        const input = await body(c, z.object({ email: z.string(), password: z.string(), name: z.string().max(80).optional() }));
-        const { userId } = await signUp(deps.db, input, deps.config.billingMode === "hosted" ? deps.config.hostedFreeCredits : 0);
-        await startSession(c, deps.db, userId);
-        return c.json({ ok: true }, 201);
-      },
-    },
-    {
-      method: "post",
-      path: "/api/auth/login",
-      access: "public",
-      middleware: [authThrottle],
-      handler: async (c) => {
-        const deps = c.get("deps");
-        hostedOnly(deps);
-        const input = await body(c, z.object({ email: z.string(), password: z.string() }));
-        // Also per account, so spreading guesses over many IPs does not help.
-        await enforceRateLimit(deps.rateLimiter, buildRules(deps.config.rateLimits).loginEmail, input.email.trim().toLowerCase());
-        const user = await logIn(deps.db, input.email, input.password);
-        await startSession(c, deps.db, user.id);
-        return c.json({ ok: true });
-      },
-    },
-    {
-      method: "post",
-      path: "/api/auth/logout",
-      access: "public",
-      handler: async (c) => {
-        const token = getCookie(c, SESSION_COOKIE);
-        if (token) await deleteSession(db(c), token);
-        deleteCookie(c, SESSION_COOKIE, { path: "/" });
-        return c.json({ ok: true });
-      },
-    },
-
     // ---- MCP (API key only) ----------------------------------------------------
     {
       method: "all",
@@ -223,21 +160,6 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       },
     },
 
-    // ---- hosted top-ups until a payment provider is wired in. Guarded by ADMIN_TOKEN, not a user session.
-    {
-      method: "post",
-      path: "/api/admin/credits",
-      access: "admin_token",
-      handler: async (c) => {
-        const expected = c.env.ADMIN_TOKEN;
-        const given = c.req.header("authorization")?.replace(/^Bearer\s+/i, "");
-        if (!expected || !given || !timingSafeEqual(given, expected)) throw new AppError("UNAUTHENTICATED", "Invalid admin token");
-        const input = await body(c, z.object({ workspaceId: z.string(), credits: z.number().int().positive() }));
-        await grantCredits(db(c), input.workspaceId, input.credits, "topup");
-        return c.json({ ok: true });
-      },
-    },
-
     // ---- authenticated API -----------------------------------------------------
     {
       method: "get",
@@ -246,27 +168,13 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       handler: async (c) => {
         const { db, config, provider } = c.get("deps");
         const auth = c.get("auth");
-        const all = await listWorkspaces(db, auth.userId);
         return c.json({
           user: { id: auth.userId, email: auth.email },
-          workspace: all.find((w) => w.id === auth.workspaceId),
-          workspaces: all,
-          config: { authMode: config.authMode, billingMode: config.billingMode, dataMode: provider.mode, markup: config.markup },
+          workspace: await getWorkspace(db, auth.workspaceId, auth.role),
+          config: { authMode: config.authMode, dataMode: provider.mode },
         });
       },
     },
-    {
-      method: "post",
-      path: "/api/workspaces",
-      access: "session",
-      handler: async (c) => {
-        const deps = c.get("deps");
-        hostedOnly(deps);
-        const { name } = await body(c, z.object({ name: z.string().trim().min(1).max(80) }));
-        return c.json(await createWorkspace(deps.db, c.get("auth").userId, name, deps.config.billingMode === "hosted" ? deps.config.hostedFreeCredits : 0), 201);
-      },
-    },
-
     // businesses
     { method: "get", path: "/api/businesses", access: "session", handler: async (c) => c.json(await listBusinesses(db(c), ws(c))) },
     {
@@ -313,7 +221,7 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       access: "session",
       handler: async (c) => {
         const overview = await getGbpOverview(db(c), ws(c), asBusinessId(param(c, "id")));
-        const quote = quoteGbpSnapshot(c.get("deps").config);
+        const quote = quoteGbpSnapshot();
         // A monthly run is one snapshot a month.
         return c.json({ ...overview, quote, monthlyCostUsd: quote.chargedUsd });
       },
@@ -376,7 +284,7 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       access: "session",
       handler: async (c) => {
         const input = await body(c, z.object({ gridSize: z.number().int().min(GRID_MIN_SIZE).max(GRID_MAX_SIZE), queueMode: z.enum(QUEUE_MODES) }));
-        return c.json(quoteScan(c.get("deps").config, input.gridSize, input.queueMode));
+        return c.json(quoteScan(input.gridSize, input.queueMode));
       },
     },
     {
@@ -572,6 +480,21 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       },
     },
 
+    // scan webhook (signed scan.completed); the URL and secret are admin-only
+    { method: "get", path: "/api/webhook-settings", access: "admin", handler: async (c) => c.json(await getWebhookSettings(db(c), ws(c))) },
+    {
+      method: "put",
+      path: "/api/webhook-settings",
+      access: "admin",
+      handler: async (c) => c.json(await saveWebhookSettings(c.get("deps"), ws(c), await body(c, webhookSettingsSchema), new URL(c.req.url).origin)),
+    },
+    {
+      method: "post",
+      path: "/api/webhook-settings/test",
+      access: "admin",
+      handler: async (c) => c.json(await sendTestWebhook(c.get("deps"), ws(c))),
+    },
+
     // settings
     { method: "get", path: "/api/branding", access: "session", handler: async (c) => c.json(await getBranding(db(c), ws(c))) },
     {
@@ -603,7 +526,7 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
       method: "get",
       path: "/api/usage",
       access: "session",
-      handler: async (c) => c.json(await getUsageSummary(db(c), ws(c), c.get("deps").config.billingMode, c.get("deps").now?.())),
+      handler: async (c) => c.json(await getUsageSummary(db(c), ws(c), c.get("deps").now?.())),
     },
   ];
 }
@@ -625,7 +548,8 @@ export function createApp(options: AppOptions = {}) {
       }
       return c.json({ error: { code: error.code, message: error.message } }, ERROR_STATUS[error.code] as 400);
     }
-    console.error("unhandled", error);
+    // Never the raw error: a failed query's message lists its bound parameters.
+    console.error("unhandled", errorForLog(error));
     return c.json({ error: { code: "INTERNAL_ERROR" satisfies ErrorCode, message: "Something went wrong" } }, 500);
   });
 
@@ -674,13 +598,4 @@ export function createApp(options: AppOptions = {}) {
 /** Cloudflare sets cf-connecting-ip; other headers are client-controlled, so they are not trusted. */
 function clientIp(c: { req: { header: (name: string) => string | undefined } }): string {
   return c.req.header("cf-connecting-ip") ?? "unknown";
-}
-
-function timingSafeEqual(a: string, b: string): boolean {
-  const enc = new TextEncoder();
-  const x = enc.encode(a);
-  const y = enc.encode(b);
-  let diff = x.length ^ y.length;
-  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
-  return diff === 0;
 }

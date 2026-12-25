@@ -1,4 +1,5 @@
 // Small shadcn-style primitives (cva + tokens), enough for Phase 1.
+import { Menu } from "@base-ui/react/menu";
 import { cva, type VariantProps } from "class-variance-authority";
 import { createContext, useContext, useId } from "react";
 import type { ButtonHTMLAttributes, ComponentProps, HTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes, TableHTMLAttributes, TdHTMLAttributes, TextareaHTMLAttributes } from "react";
@@ -153,3 +154,19 @@ export function Stat({ label, value, hint }: { label: string; value: ReactNode; 
     </Card>
   );
 }
+
+// Dropdown menus (Base UI Menu: roving focus, arrow keys, Escape, typeahead). Use with
+// <Menu.Root><Menu.Trigger className={button({ variant: "outline" })}>…</Menu.Trigger><MenuContent>…</MenuContent></Menu.Root>.
+export const menuItem =
+  "flex w-full cursor-default select-none items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm outline-none data-highlighted:bg-accent data-disabled:pointer-events-none data-disabled:opacity-50";
+
+export function MenuContent({ children, align = "end" }: { children: ReactNode; align?: "start" | "center" | "end" }) {
+  return (
+    <Menu.Portal>
+      <Menu.Positioner sideOffset={4} align={align} className="z-50 outline-none">
+        <Menu.Popup className="min-w-48 rounded-lg border border-border bg-card p-1 text-card-foreground shadow-md outline-none">{children}</Menu.Popup>
+      </Menu.Positioner>
+    </Menu.Portal>
+  );
+}
+export const MenuSeparator = () => <Menu.Separator className="mx-1 my-1 h-px bg-border" />;

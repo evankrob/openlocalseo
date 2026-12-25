@@ -5,9 +5,9 @@
 import { defineConfig, devices } from "@playwright/test";
 
 const PORT = 5199;
-const HOSTED_PORT = 5198;
+const DEMO_PORT = 5198;
 
-const server = (port: number, authMode: string, stateDir: string, resetFirst = false) => ({
+const server = (port: number, stateDir: string, resetFirst = false) => ({
   command: `${resetFirst ? `rm -rf ${stateDir} && ` : ""}npx wrangler d1 migrations apply DB --local --persist-to ${stateDir} && npx vite dev --port ${port} --strictPort`,
   url: `http://localhost:${port}/api/health`,
   reuseExistingServer: !process.env.CI,
@@ -16,13 +16,14 @@ const server = (port: number, authMode: string, stateDir: string, resetFirst = f
   stdout: process.env.E2E_SERVER_LOGS ? "pipe" as const : "ignore" as const,
   stderr: process.env.E2E_SERVER_LOGS ? "pipe" as const : "ignore" as const,
   env: {
-    AUTH_MODE: authMode,
-    BILLING_MODE: "byok",
+    AUTH_MODE: "local_noauth",
     DATAFORSEO_MODE: "mock",
     // Fast, deterministic mock: tasks are ready after 1s and polled every second.
     MOCK_STANDARD_DELAY_SECONDS: "1",
     MOCK_PRIORITY_DELAY_SECONDS: "1",
     POLL_INTERVAL_SECONDS: "1",
+    // Off here only: runs repeated within an hour share the database that counts the scans.
+    RATE_LIMIT_SCANS_PER_HOUR: "0",
     CLOUDFLARE_INCLUDE_PROCESS_ENV: "true",
     LOCAL_STATE_DIR: stateDir,
   },
@@ -43,9 +44,8 @@ export default defineConfig({
   },
   webServer: [
     // Migrations are idempotent; the specs use unique names, so local dev data is left alone.
-    server(PORT, "local_noauth", ".wrangler/state"),
-    // demo.spec.ts needs an empty workspace: it signs up test accounts here, in a database of its own
-    // that starts empty (sign-ups are rate limited, so old ones would block a rerun).
-    server(HOSTED_PORT, "hosted", ".wrangler/e2e-hosted", true),
+    server(PORT, ".wrangler/state"),
+    // demo.spec.ts needs an empty workspace, so it gets a database of its own that starts empty.
+    server(DEMO_PORT, ".wrangler/e2e-demo", true),
   ],
 });

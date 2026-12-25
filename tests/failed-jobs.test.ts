@@ -5,11 +5,9 @@ import { z } from "zod";
 import { AppError } from "@/shared/errors";
 import { first as firstRow } from "@/shared/assert";
 import { asTrackerId, type TrackerId, type WorkspaceId } from "@/shared/ids";
-import { creditsForProviderUsd } from "@/shared/pricing";
 import { saveAlertSettings } from "@/worker/alerts";
-import { getBalance } from "@/worker/billing/credits";
 import { MockDataForSeo } from "@/worker/dataforseo/mock";
-import { alerts, creditLedger, gbpSnapshots, scanPoints, scans } from "@/worker/db/schema";
+import { alerts, gbpSnapshots, scanPoints, scans } from "@/worker/db/schema";
 import { createGbpSnapshot } from "@/worker/gbp/service";
 import { handleQueueBatch, type QueueMessage } from "@/worker/queue";
 import { DLQ_QUEUE, FAILED_AFTER_RETRIES, classifyJobError, retryDelaySeconds } from "@/worker/scans/failed";
@@ -18,7 +16,7 @@ import { handleScanJob, type ProcessDeps } from "@/worker/scans/process";
 import { createScan } from "@/worker/scans/service";
 import { createHarness, getScan, seedTracker, seedWorkspace, type Harness } from "./helpers/harness";
 import { seedBusiness, wrapProvider } from "./helpers/gbp";
-import { business, client } from "./helpers/http";
+import { business, client, workspaceClient } from "./helpers/http";
 
 class FakeMessage implements QueueMessage {
   acked = 0;
@@ -40,10 +38,10 @@ const deliver = (deps: ProcessDeps, queue: string, ...messages: FakeMessage[]) =
 
 type Counts = { posts: number; reviewPosts: number };
 
-async function hostedHarness(credits = 1000) {
+async function harness() {
   const counts: Counts = { posts: 0, reviewPosts: 0 };
   const h = await createHarness({
-    env: { BILLING_MODE: "hosted", AUTH_MODE: "local_noauth" },
+    env: { AUTH_MODE: "local_noauth" },
     provider: (clock, target) => {
       const inner = new MockDataForSeo({ now: () => clock.now, target });
       return wrapProvider(inner, {
@@ -52,12 +50,10 @@ async function hostedHarness(credits = 1000) {
       });
     },
   });
-  const ws = await seedWorkspace(h.db, credits);
+  const ws = await seedWorkspace(h.db);
   return { h, ws, counts };
 }
 
-const refunds = async (h: Harness, reason: "scan_refund" | "gbp_refund") =>
-  (await h.db.select().from(creditLedger)).filter((r) => r.reason === reason);
 const jobAlerts = (h: Harness) => h.db.select().from(alerts).then((rows) => rows.filter((a) => a.kind === "job_failed"));
 
 describe("dead-letter queue consumer: scans", () => {
@@ -66,15 +62,12 @@ describe("dead-letter queue consumer: scans", () => {
   let trackerId: TrackerId;
   let counts: Counts;
   beforeEach(async () => {
-    ({ h, ws, counts } = await hostedHarness());
+    ({ h, ws, counts } = await harness());
     ({ trackerId } = await seedTracker(h.db, ws));
   });
 
-  it("fails the scan and its pending points, refunds the whole hold once, raises one alert, and is idempotent on redelivery", async () => {
-    const start = await getBalance(h.db, ws);
+  it("fails the scan and its pending points once, raises one alert, and is idempotent on redelivery", async () => {
     const { scanId } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
-    const held = start - (await getBalance(h.db, ws));
-    expect(held).toBeGreaterThan(0);
     h.queue.messages.length = 0; // the original message exhausted its retries
 
     const first = new FakeMessage({ type: "post", scanId }, 6);
@@ -88,8 +81,7 @@ describe("dead-letter queue consumer: scans", () => {
     const points = await h.db.select().from(scanPoints).where(eq(scanPoints.scanId, scanId));
     expect(points).toHaveLength(25);
     expect(points.every((p) => p.status === "failed" && p.error === FAILED_AFTER_RETRIES)).toBe(true);
-    expect(await getBalance(h.db, ws)).toBe(start);
-    expect((await refunds(h, "scan_refund")).map((r) => r.delta)).toEqual([held]);
+    expect(scan.costUsd).toBe(0);
     const alert = firstRow(await jobAlerts(h), "the job_failed alert");
     expect(alert).toMatchObject({ workspaceId: ws, trackerId, scanId, severity: "warning", businessId: null, snapshotId: null });
     expect(JSON.parse(alert.metrics)).toEqual({ message: FAILED_AFTER_RETRIES });
@@ -98,14 +90,12 @@ describe("dead-letter queue consumer: scans", () => {
     const again = new FakeMessage({ type: "collect", scanId, pointIds: ["x"] }, 6);
     await deliver(h.deps, DLQ_QUEUE, first, again);
     expect(again.acked).toBe(1);
-    expect(await getBalance(h.db, ws)).toBe(start);
-    expect(await refunds(h, "scan_refund")).toHaveLength(1);
+    expect(await getScan(h.db, scanId)).toEqual(scan);
     expect(await jobAlerts(h)).toHaveLength(1);
     expect(counts.posts).toBe(0);
   });
 
-  it("settles on what was really spent when tasks were already posted, and never posts again", async () => {
-    const start = await getBalance(h.db, ws);
+  it("keeps what was really spent when tasks were already posted, and never posts again", async () => {
     const { scanId } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
     await handleScanJob(h.deps, h.queue.messages.shift()!.job); // post
     expect(counts.posts).toBe(1);
@@ -118,27 +108,22 @@ describe("dead-letter queue consumer: scans", () => {
     await deliver(h.deps, DLQ_QUEUE, msg, new FakeMessage({ type: "post", scanId }, 6));
     const scan = await getScan(h.db, scanId);
     expect(scan.status).toBe("failed");
-    expect(scan.billedCredits).toBe(creditsForProviderUsd(posted.costUsd, h.config.markup));
-    expect(await getBalance(h.db, ws)).toBe(start - scan.billedCredits);
+    expect(scan.costUsd).toBe(posted.costUsd);
     expect((await h.db.select().from(scanPoints).where(eq(scanPoints.scanId, scanId))).every((p) => p.status === "failed")).toBe(true);
     expect(await jobAlerts(h)).toHaveLength(1);
     expect(counts.posts).toBe(1);
   });
 
   it("leaves a scan that finished normally alone", async () => {
-    const start = await getBalance(h.db, ws);
     const { scanId } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
     await h.queue.drain(h.deps);
     const done = await getScan(h.db, scanId);
-    const balance = await getBalance(h.db, ws);
     expect(done.status).toBe("completed");
-    expect(balance).toBeLessThanOrEqual(start);
 
     const msg = new FakeMessage({ type: "collect", scanId, pointIds: [] }, 6);
     await deliver(h.deps, DLQ_QUEUE, msg);
     expect(msg.acked).toBe(1);
     expect(await getScan(h.db, scanId)).toEqual(done);
-    expect(await getBalance(h.db, ws)).toBe(balance);
     expect(await jobAlerts(h)).toEqual([]);
   });
 
@@ -178,15 +163,13 @@ describe("dead-letter queue consumer: scans", () => {
 });
 
 describe("dead-letter queue consumer: Google profile snapshots", () => {
-  it("fails the snapshot, settles credits once, raises one alert, and never posts the reviews task again", async () => {
-    const { h, ws, counts } = await hostedHarness();
+  it("fails the snapshot once, keeps its cost, raises one alert, and never posts the reviews task again", async () => {
+    const { h, ws, counts } = await harness();
     const businessId = await seedBusiness(h.db, ws);
-    const start = await getBalance(h.db, ws);
     const { snapshotId } = await createGbpSnapshot(h.deps, ws, businessId, { trigger: "manual" });
     await handleScanJob(h.deps, h.queue.messages.shift()!.job); // profile call + reviews task_post
     expect(counts.reviewPosts).toBe(1);
     h.queue.messages.length = 0;
-    expect(await getBalance(h.db, ws)).toBeLessThan(start);
 
     const msg = new FakeMessage({ type: "gbp_reviews_collect", snapshotId, attempt: 4 }, 6);
     await deliver(h.deps, DLQ_QUEUE, msg);
@@ -194,13 +177,10 @@ describe("dead-letter queue consumer: Google profile snapshots", () => {
     const snap = firstRow(await h.db.select().from(gbpSnapshots).where(eq(gbpSnapshots.id, snapshotId)), "the snapshot row");
     expect(snap).toMatchObject({ status: "failed", error: FAILED_AFTER_RETRIES });
     expect(snap.reviewsTaskId).not.toBeNull();
-    expect(snap.billedCredits).toBe(creditsForProviderUsd(snap.costUsd, h.config.markup));
-    expect(await getBalance(h.db, ws)).toBe(start - snap.billedCredits);
-    const refundRows = (await refunds(h, "gbp_refund")).length;
+    expect(snap.costUsd).toBeGreaterThan(0);
 
     await deliver(h.deps, DLQ_QUEUE, new FakeMessage({ type: "gbp_snapshot", snapshotId }), msg);
-    expect(await getBalance(h.db, ws)).toBe(start - snap.billedCredits);
-    expect(await refunds(h, "gbp_refund")).toHaveLength(refundRows);
+    expect(firstRow(await h.db.select().from(gbpSnapshots).where(eq(gbpSnapshots.id, snapshotId)), "the snapshot row")).toEqual(snap);
     const rows = await jobAlerts(h);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ workspaceId: ws, businessId, snapshotId, scanId: null, trackerId: null });
@@ -213,11 +193,9 @@ describe("retry policy", () => {
   let ws: WorkspaceId;
   let trackerId: TrackerId;
   let counts: Counts;
-  let start: number;
   beforeEach(async () => {
-    ({ h, ws, counts } = await hostedHarness());
+    ({ h, ws, counts } = await harness());
     ({ trackerId } = await seedTracker(h.db, ws));
-    start = await getBalance(h.db, ws);
   });
 
   /** Deps whose queue breaks after the tasks were posted, so handlePost throws `error`. */
@@ -252,14 +230,14 @@ describe("retry policy", () => {
     expect(counts.posts).toBe(1);
   });
 
-  it("fails the scan at once on a permanent error: acked, no retry, credits settled, alert raised, no re-post", async () => {
+  it("fails the scan at once on a permanent error: acked, no retry, cost kept, alert raised, no re-post", async () => {
     const { scanId, job } = await postJob();
     const msg = new FakeMessage(job, 1);
     await deliver(breaking(new AppError("VALIDATION_ERROR", "Grid size is not supported")), SCANS_QUEUE, msg);
     expect(msg).toMatchObject({ acked: 1, retries: [] });
     const scan = await getScan(h.db, scanId);
     expect(scan).toMatchObject({ status: "failed", error: "Processing failed: Grid size is not supported" });
-    expect(await getBalance(h.db, ws)).toBe(start - scan.billedCredits);
+    expect(scan.costUsd).toBeGreaterThan(0);
     expect(await jobAlerts(h)).toHaveLength(1);
     expect(counts.posts).toBe(1);
 
@@ -280,7 +258,7 @@ describe("retry policy", () => {
   });
 
   it("classifies errors", () => {
-    const permanent = ["VALIDATION_ERROR", "NOT_FOUND", "INSUFFICIENT_CREDITS", "COST_CEILING_EXCEEDED", "DATAFORSEO_AUTH_FAILED", "FORBIDDEN", "SCAN_IN_PROGRESS"] as const;
+    const permanent = ["VALIDATION_ERROR", "NOT_FOUND", "COST_CEILING_EXCEEDED", "DATAFORSEO_AUTH_FAILED", "FORBIDDEN", "SCAN_IN_PROGRESS"] as const;
     for (const code of permanent) expect(classifyJobError(new AppError(code))).toBe("permanent");
     for (const code of ["UPSTREAM_UNAVAILABLE", "RATE_LIMITED", "INTERNAL_ERROR"] as const) expect(classifyJobError(new AppError(code))).toBe("transient");
     expect(classifyJobError(z.string().safeParse(1).error)).toBe("permanent");
@@ -299,8 +277,8 @@ describe("retry policy", () => {
 });
 
 describe("GET /api/ops/failed-jobs and POST /api/scans/:id/retry", () => {
-  const env = { AUTH_MODE: "hosted", BILLING_MODE: "hosted", HOSTED_FREE_CREDITS: "500" };
-  const password = "correct horse battery";
+  const env = { AUTH_MODE: "local_noauth" };
+  const unauthenticated = (h: Harness) => client(h, {}, { authorization: "Bearer olseo_wrong" });
 
   async function twoWorkspaces() {
     const counts: Counts = { posts: 0, reviewPosts: 0 };
@@ -312,9 +290,7 @@ describe("GET /api/ops/failed-jobs and POST /api/scans/:id/retry", () => {
       },
     });
     const a = client(h);
-    const b = client(h);
-    await a.call("POST", "/api/auth/signup", { email: "a@example.com", password });
-    await b.call("POST", "/api/auth/signup", { email: "b@example.com", password });
+    const b = await workspaceClient(h);
     const biz = await a.call("POST", "/api/businesses", business);
     const tracker = await a.call("POST", "/api/trackers", { businessId: biz.json.id, keyword: "coffee shop", gridSize: 5 });
     return { h, a, b, counts, trackerId: tracker.json.id as string, businessId: biz.json.id as string };
@@ -347,7 +323,7 @@ describe("GET /api/ops/failed-jobs and POST /api/scans/:id/retry", () => {
 
     // Another workspace sees none of it.
     expect((await t.b.call("GET", "/api/ops/failed-jobs")).json.jobs).toEqual([]);
-    expect((await client(t.h).call("GET", "/api/ops/failed-jobs")).status).toBe(401);
+    expect((await unauthenticated(t.h).call("GET", "/api/ops/failed-jobs")).status).toBe(401);
   });
 
   it("is admin only", async () => {
@@ -365,22 +341,20 @@ describe("GET /api/ops/failed-jobs and POST /api/scans/:id/retry", () => {
     expect((await call("POST", "/api/scans/whatever/retry", {}, staff)).status).toBe(403);
   });
 
-  it("retry creates a NEW scan for the same tracker with a fresh hold, leaving the failed one as it was", async () => {
+  it("retry creates a NEW scan for the same tracker with a fresh quote, leaving the failed one as it was", async () => {
     const t = await twoWorkspaces();
     const failedId = await deadScan(t);
     const failedBefore = await getScan(t.h.db, failedId);
     const failedPoints = await t.h.db.select().from(scanPoints).where(eq(scanPoints.scanId, failedId));
-    const balance = (await t.a.call("GET", "/api/usage")).json.credits.balance as number;
     expect(t.counts.posts).toBe(1);
 
     const res = await t.a.call("POST", `/api/scans/${failedId}/retry`, {});
     expect(res.status).toBe(202);
     expect(res.json.retriedScanId).toBe(failedId);
     expect(res.json.scanId).not.toBe(failedId);
-    expect(res.json.quote.credits).toBeGreaterThan(0);
+    expect(res.json.quote.chargedUsd).toBeGreaterThan(0);
     const created = await getScan(t.h.db, res.json.scanId);
-    expect(created).toMatchObject({ status: "queued", trackerId: t.trackerId, trigger: "manual", reservedCredits: res.json.quote.credits, costUsd: 0 });
-    expect((await t.a.call("GET", "/api/usage")).json.credits.balance).toBe(balance - res.json.quote.credits);
+    expect(created).toMatchObject({ status: "queued", trackerId: t.trackerId, trigger: "manual", costUsd: 0 });
 
     await t.h.queue.drain(t.h.deps);
     expect(t.counts.posts).toBe(2); // a fresh task_post, not a replay
@@ -397,7 +371,7 @@ describe("GET /api/ops/failed-jobs and POST /api/scans/:id/retry", () => {
     expect(other.status).toBe(404);
     expect(other.json.error.code).toBe("NOT_FOUND");
     expect((await t.a.call("POST", "/api/scans/nope/retry", {})).status).toBe(404);
-    expect((await client(t.h).call("POST", `/api/scans/${failedId}/retry`, {})).status).toBe(401);
+    expect((await unauthenticated(t.h).call("POST", `/api/scans/${failedId}/retry`, {})).status).toBe(401);
 
     const first = await t.a.call("POST", `/api/scans/${failedId}/retry`, {});
     expect(first.status).toBe(202);
@@ -409,18 +383,6 @@ describe("GET /api/ops/failed-jobs and POST /api/scans/:id/retry", () => {
     expect(completed.status).toBe(400);
     expect(completed.json.error.message).toContain("failed");
     expect((await t.a.call("POST", `/api/scans/${failedId}/retry`, { maxCostUsd: 0.0001 })).json.error.code).toBe("COST_CEILING_EXCEEDED");
-  });
-
-  it("retry refuses when the workspace cannot afford a new hold, charging nothing", async () => {
-    const t = await twoWorkspaces();
-    const failedId = await deadScan(t);
-    const wsA = (await t.a.call("GET", "/api/me")).json.workspace.id as string;
-    const { workspaces } = await import("@/worker/db/schema");
-    await t.h.db.update(workspaces).set({ creditBalance: 0 }).where(eq(workspaces.id, wsA));
-    const res = await t.a.call("POST", `/api/scans/${failedId}/retry`, {});
-    expect(res.status).toBe(402);
-    expect(res.json.error.code).toBe("INSUFFICIENT_CREDITS");
-    expect(await t.h.db.select().from(scans).where(eq(scans.trackerId, t.trackerId))).toHaveLength(1);
   });
 
   it("surfaces job_failed in the alerts API", async () => {

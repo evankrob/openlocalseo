@@ -9,13 +9,12 @@ import type { Env } from "./env";
 export type RouteMethod = "get" | "post" | "put" | "patch" | "delete" | "all";
 
 /**
- * - public: no credentials (health, public report links, signup/login/logout)
+ * - public: no credentials (health, config, public report links)
  * - session: any signed-in member of the workspace (or an API key)
  * - admin: signed in with role admin or owner
- * - admin_token: the ADMIN_TOKEN bearer, checked in the handler (hosted top-ups)
  * - api_key: an API key, checked in the handler (MCP)
  */
-export type RouteAccess = "public" | "session" | "admin" | "admin_token" | "api_key";
+export type RouteAccess = "public" | "session" | "admin" | "api_key";
 
 export type RouteDef<E extends { Bindings: Env }> = {
   method: RouteMethod;

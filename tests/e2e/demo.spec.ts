@@ -1,22 +1,22 @@
 // Demo data, from an empty workspace: load it, see it labeled everywhere, and
-// remove it. Runs against its own server and database, with a new test account
-// per test, because the button only shows while a workspace has no business.
+// remove it. Runs against its own server and database, emptied before each test,
+// because the button only shows while the workspace has no business.
 import { expect, test, type Browser, type Page } from "@playwright/test";
 
 const BASE = "http://localhost:5198";
 test.use({ baseURL: BASE });
+// All tests share the one workspace.
+test.describe.configure({ mode: "serial" });
 
-let account = 0;
-/** A signed-in page of a brand-new, empty workspace. */
-async function newWorkspace(browser: Browser, viewport = { width: 1280, height: 900 }): Promise<Page> {
+/** A page of the emptied workspace. */
+async function emptyWorkspace(browser: Browser, viewport = { width: 1280, height: 900 }): Promise<Page> {
   const context = await browser.newContext({ baseURL: BASE, viewport });
   // Nothing outside this machine, map tiles included.
   await context.route((url) => url.hostname !== "localhost", (route) => route.abort());
   const page = await context.newPage();
-  await page.goto("/signup");
-  await page.getByLabel("Email").fill(`demo-${Date.now().toString(36)}-${++account}@example.com`);
-  await page.getByLabel("Password").fill("only for local tests");
-  await page.getByRole("button", { name: "Create account" }).click();
+  await page.request.delete("/api/demo");
+  for (const { id } of await (await page.request.get("/api/businesses")).json()) await page.request.delete(`/api/businesses/${id}`);
+  await page.goto("/");
   await expect(page.getByText("No grid scans yet")).toBeVisible();
   return page;
 }
@@ -24,22 +24,28 @@ async function newWorkspace(browser: Browser, viewport = { width: 1280, height: 
 const loadButton = (page: Page) => page.getByRole("button", { name: "Load demo data" });
 const removeButton = (page: Page) => page.getByRole("button", { name: "Remove demo data" });
 const label = (page: Page) => page.getByRole("note", { name: "Demo data" });
+const gridRows = (page: Page) => page.locator("main tbody tr");
 
 for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 }]) {
   test(`loads, labels and removes demo data at ${viewport.width}px`, async ({ browser }) => {
-    const page = await newWorkspace(browser, viewport);
+    const page = await emptyWorkspace(browser, viewport);
     await loadButton(page).click();
     await expect(removeButton(page)).toBeVisible();
     await expect(label(page)).toBeFocused();
     await expect(loadButton(page)).toHaveCount(0);
-    // Every card says so, and the page still fits the screen.
-    const cards = page.locator('main a[href^="/trackers/"]:not([href$="/new"])');
-    await expect(cards).toHaveCount(3);
-    await expect(cards.filter({ hasText: "Demo data" })).toHaveCount(3);
+    // Every grid says so, offers nothing that scans, changes or deletes it, and the page still fits the screen.
+    const rows = gridRows(page);
+    await expect(rows).toHaveCount(3);
+    await expect(rows.filter({ hasText: "Demo data" })).toHaveCount(3);
+    await expect(rows.getByRole("checkbox")).toHaveCount(0);
+    await rows.first().getByRole("button", { name: /^Actions for/ }).click();
+    await expect(page.getByRole("menuitem", { name: "Open grid" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: /Run scan|Schedule|Delete/ })).toHaveCount(0);
+    await page.keyboard.press("Escape");
     expect(await page.locator("main").evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 
     // A demo grid: labeled, and with nothing on it that could start a scan.
-    await cards.filter({ hasText: "coffee shop" }).click();
+    await rows.filter({ hasText: "coffee shop" }).getByRole("link").first().click();
     await expect(label(page)).toBeVisible();
     await expect(page.locator(".rank-pin").first()).toBeVisible();
     await expect(page.getByRole("button", { name: /Run scan/ })).toHaveCount(0);
@@ -78,7 +84,7 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 900 
 }
 
 test("keeps a real business when the demo is removed", async ({ browser }) => {
-  const page = await newWorkspace(browser);
+  const page = await emptyWorkspace(browser);
   await page.goto("/businesses");
   await loadButton(page).click();
   await expect(removeButton(page)).toBeVisible();
@@ -97,25 +103,14 @@ test("keeps a real business when the demo is removed", async ({ browser }) => {
   await page.context().close();
 });
 
-test("is out of reach for another workspace's user and hidden from members", async ({ browser }) => {
-  const owner = await newWorkspace(browser);
-  const outsider = await newWorkspace(browser);
-  const workspaceId = await owner.evaluate(async () => ((await (await fetch("/api/me")).json()) as { workspace: { id: string } }).workspace.id);
-  const attempt = (method: string) => outsider.evaluate(
-    async ([m, id]) => (await fetch("/api/demo", { method: m, headers: { "x-workspace-id": id! } })).status,
-    [method, workspaceId],
-  );
-  expect([403, 404]).toContain(await attempt("POST"));
-  await owner.reload();
-  await expect(owner.getByText("No grid scans yet")).toBeVisible();
-
+// That another workspace's user cannot reach it is checked in tests/demo.test.ts: the app itself has one workspace.
+test("loads once for a double click, and offers members no way to remove it", async ({ browser }) => {
+  const owner = await emptyWorkspace(browser);
   // Two loads at once, as from a double click on a slow line, still give one set.
   const loads = await owner.evaluate(() => Promise.all([1, 2, 3].map(async () => (await fetch("/api/demo", { method: "POST" })).json())));
   expect(loads.filter((r) => (r as { loaded: boolean }).loaded)).toHaveLength(1);
   await owner.reload();
-  await expect(owner.locator('main a[href^="/trackers/"]:not([href$="/new"])')).toHaveCount(3);
-  expect([403, 404]).toContain(await attempt("DELETE"));
-  await owner.reload();
+  await expect(gridRows(owner)).toHaveCount(3);
   await expect(removeButton(owner)).toBeVisible();
 
   // A member sees the label but no way to remove it (the server refuses them too: tests/demo.test.ts).
@@ -127,5 +122,4 @@ test("is out of reach for another workspace's user and hidden from members", asy
   await expect(label(owner)).toBeVisible();
   await expect(removeButton(owner)).toHaveCount(0);
   await owner.context().close();
-  await outsider.context().close();
 });

@@ -3,14 +3,15 @@
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { asWorkspaceId } from "@/shared/ids";
-import { apiCalls, gbpSnapshots, scans } from "@/worker/db/schema";
+import { apiCalls, gbpSnapshots, scanPoints, scans, webhookDeliveries, webhookSettings } from "@/worker/db/schema";
 import { runDailyTick } from "@/worker/cron";
+import { saveWebhookSettings } from "@/worker/webhooks";
 import { createRateLimiter } from "@/worker/ratelimit";
 import { createHarness, seedTracker, type Harness } from "./helpers/harness";
 import { sent } from "./helpers/db";
 import { client } from "./helpers/http";
 
-const LOCAL = { env: { BILLING_MODE: "byok", AUTH_MODE: "local_noauth" } } as const;
+const LOCAL = { env: { AUTH_MODE: "local_noauth" } } as const;
 
 async function setup() {
   const h = await createHarness(LOCAL);
@@ -93,6 +94,38 @@ describe("a large workspace", () => {
     expect(new Set(snapshots.map((s) => s.businessId)).size).toBe(60);
     expect(snapshots).toHaveLength(60);
   });
+});
+
+describe("the daily run with everything at its limit", () => {
+  it("stays within what a Worker may send D1: grids, profiles, lost webhook events and events to send again", async () => {
+    const { h, ws } = await setup();
+    h.deps.webhookSender = async () => ({ status: 200 });
+    await saveWebhookSettings(h.deps, ws, { enabled: true, url: "https://hooks.example.com/x", secret: "whsec_made_up_0123456789" }, "https://seo.example.com");
+    await h.db.update(webhookSettings).set({ enabledAt: "2026-01-01T00:00:00.000Z" });
+    for (let i = 0; i < 230; i++) await seedTracker(h.db, ws, { id: `t${i}`, business: { gbpTracking: i < 60, gbpNextRunAt: "2026-10-14T00:00:00.000Z" }, gridSize: 13, scheduleFrequency: "monthly", scheduleDay: 14, nextRunAt: "2026-10-14T00:00:00.000Z" });
+    const recent = new Date(h.clock.now - 86_400_000).toISOString();
+    for (let i = 0; i < 230; i++) {
+      await finishedScans(h, ws, `t${i}`, 2);
+      // One scan of each grid has an event that was never sent, the other has none.
+      await h.db.insert(webhookDeliveries).values({ id: `d${i}`, workspaceId: ws, scanId: `t${i}-s0`, event: "scan.completed", payload: "{}", status: "pending", createdAt: recent, updatedAt: recent });
+    }
+    await h.db.update(scans).set({ createdAt: recent, completedAt: recent });
+    let sweeps = 0;
+    for (let day = 0; day < 6; day++) {
+      sent.statements = 0;
+      await runDailyTick(h.deps);
+      expect(sent.statements, `day ${day}`).toBeLessThan(1000);
+      sweeps += h.queue.messages.filter((m) => m.job.type === "webhook_deliver").length;
+      h.queue.messages = [];
+      h.clock.now += 86_400_000;
+    }
+    // 230 events to send again and 25 missing ones a day.
+    expect(sweeps).toBeGreaterThanOrEqual(230 + 6 * 25);
+    // None of these scans were run: each was stopped the next day, with all its points.
+    const stopped = await h.db.select({ status: scans.status, points: scanPoints.status }).from(scans).innerJoin(scanPoints, eq(scanPoints.scanId, scans.id)).where(eq(scans.trigger, "schedule"));
+    expect(new Set(stopped.map((s) => `${s.status} ${s.points}`).filter((s) => !s.endsWith("skipped")))).toEqual(new Set(["failed failed"]));
+    expect(await h.db.$count(scans, eq(scans.trigger, "schedule"))).toBe(230);
+  }, 60_000);
 });
 
 describe("a long history", () => {

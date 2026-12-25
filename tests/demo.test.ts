@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { must } from "@/shared/assert";
 import type { WorkspaceId } from "@/shared/ids";
 import type { Db } from "@/worker/db";
-import { alerts, apiCalls, businesses, businessServiceAreas, creditLedger, gbpSnapshots, memberships, reportShares, scanPoints, scanResults, scans, trackerCompetitors, trackers, workspaceBranding } from "@/worker/db/schema";
+import { alerts, apiCalls, businesses, businessServiceAreas, creditLedger, gbpSnapshots, reportShares, scanPoints, scanResults, scans, trackerCompetitors, trackers, workspaceBranding } from "@/worker/db/schema";
 import { MockDataForSeo } from "@/worker/dataforseo/mock";
 import type { DataForSeoProvider } from "@/worker/dataforseo/types";
 import { loadDemoData, removeDemoData } from "@/worker/demo/service";
@@ -12,7 +12,7 @@ import { runDueGbpSnapshots } from "@/worker/gbp/service";
 import { runDueSchedules } from "@/worker/scans/schedule";
 import { wrapProvider } from "./helpers/gbp";
 import { createHarness, seedTracker, seedWorkspace, type Harness } from "./helpers/harness";
-import { business as realBusiness, client, mcpCall } from "./helpers/http";
+import { business as realBusiness, client, mcpCall, workspaceClient } from "./helpers/http";
 
 const TABLES = { businesses, businessServiceAreas, trackers, scans, scanPoints, scanResults, trackerCompetitors, reportShares, workspaceBranding, apiCalls, creditLedger, gbpSnapshots, alerts };
 
@@ -86,7 +86,7 @@ describe("loading and removing demo data", () => {
   });
 
   it("removes only the demo rows of its own workspace", async () => {
-    const other = await seedWorkspace(h.db, 0, "ws-2");
+    const other = await seedWorkspace(h.db, "ws-2");
     await loadDemoData(h.db, ws, { now: now() });
     await loadDemoData(h.db, other, { now: now() });
     // A real business that looks exactly like a demo one, added after the demo.
@@ -199,34 +199,29 @@ describe("demo data stays inside the app", () => {
 
 describe("who may load and remove demo data", () => {
   it("only an owner or admin, and only in their own workspace", async () => {
-    const h = await createHarness({ env: { AUTH_MODE: "hosted" } });
-    const signUp = async (name: string) => {
-      const c = client(h);
-      await c.call("POST", "/api/auth/signup", { email: `${name}@example.com`, password: "correct horse battery" });
-      return { ...c, me: (await c.call("GET", "/api/me")).json };
-    };
-    const owner = await signUp("owner");
-    const member = await signUp("member");
-    const outsider = await signUp("outsider");
-    const workspaceA: string = owner.me.workspace.id;
+    const h = await createHarness({ env: { AUTH_MODE: "cloudflare_access" } });
+    const owner = await workspaceClient(h, { name: "A" });
+    const workspaceA = owner.workspaceId;
+    const member = await workspaceClient(h, { workspaceId: workspaceA, role: "member" });
+    const outsider = await workspaceClient(h, { name: "B" });
+    // The workspace comes from the sign-in alone: naming another one changes nothing.
     const inA = { "x-workspace-id": workspaceA };
-    await h.db.insert(memberships).values({ workspaceId: workspaceA, userId: member.me.user.id, role: "member" });
     const inWorkspaceA = () => h.db.$count(businesses, eq(businesses.workspaceId, workspaceA));
 
     for (const method of ["POST", "DELETE"]) {
       expect((await client(h).call(method, "/api/demo")).status).toBe(401);
       expect((await member.call(method, "/api/demo", undefined, inA)).status).toBe(403);
-      const res = await outsider.call(method, "/api/demo", undefined, inA);
-      expect([403, 404]).toContain(res.status);
     }
     expect(await h.db.$count(businesses)).toBe(0);
 
     expect((await owner.call("POST", "/api/demo")).json).toEqual({ loaded: true });
     expect((await member.call("DELETE", "/api/demo", undefined, inA)).status).toBe(403);
-    expect([403, 404]).toContain((await outsider.call("DELETE", "/api/demo", undefined, inA)).status);
+    expect((await outsider.call("DELETE", "/api/demo", undefined, inA)).json).toEqual({ removed: 0 });
+    expect(await inWorkspaceA()).toBe(3);
     // In their own workspace it works, and touches only that one.
-    expect((await outsider.call("POST", "/api/demo")).json).toEqual({ loaded: true });
-    expect((await outsider.call("DELETE", "/api/demo")).json).toEqual({ removed: 3 });
+    expect((await outsider.call("POST", "/api/demo", undefined, inA)).json).toEqual({ loaded: true });
+    expect(await inWorkspaceA()).toBe(3);
+    expect((await outsider.call("DELETE", "/api/demo", undefined, inA)).json).toEqual({ removed: 3 });
     expect(await inWorkspaceA()).toBe(3);
   });
 

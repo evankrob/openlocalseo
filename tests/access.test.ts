@@ -3,16 +3,15 @@ import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { memberships, reportShares } from "@/worker/db/schema";
 import { createHarness, type Harness } from "./helpers/harness";
-import { business, client } from "./helpers/http";
+import { business, client, workspaceClient } from "./helpers/http";
 
 beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation(() => {});
 });
 
 async function setup() {
-  const h = await createHarness({ env: { AUTH_MODE: "hosted", BILLING_MODE: "byok" } });
-  const { call } = client(h);
-  await call("POST", "/api/auth/signup", { email: "owner@example.com", password: "only for local tests" });
+  const h = await createHarness({ env: { AUTH_MODE: "cloudflare_access" } });
+  const { call } = await workspaceClient(h, { name: "Agency" });
   const biz = (await call("POST", "/api/businesses", business)).json;
   const tracker = (await call("POST", "/api/trackers", { businessId: biz.id, keyword: "coffee shop", gridSize: 3 })).json;
   const scanId = (await call("POST", `/api/trackers/${tracker.id}/scans`, {})).json.scanId;

@@ -1,0 +1,1 @@
+ALTER TABLE `webhook_settings` ADD `enabled_at` text;

@@ -7,7 +7,7 @@ import { at, must } from "@/shared/assert";
 import { MAX_PINNED } from "@/shared/overlay";
 import { scanResults, scans } from "@/worker/db/schema";
 import { createHarness } from "./helpers/harness";
-import { business, client } from "./helpers/http";
+import { business, client, workspaceClient } from "./helpers/http";
 
 type Competitor = {
   identity: string;
@@ -20,11 +20,9 @@ type Competitor = {
 };
 
 async function setup() {
-  const h = await createHarness({ env: { AUTH_MODE: "hosted" } });
+  const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
   const a = client(h);
-  const b = client(h);
-  await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-  await b.call("POST", "/api/auth/signup", { email: "b@example.com", password: "another long password" });
+  const b = await workspaceClient(h);
   const biz = await a.call("POST", "/api/businesses", business);
   const tracker = await a.call("POST", "/api/trackers", { businessId: biz.json.id, keyword: "coffee shop", gridSize: 5 });
   const trackerId = tracker.json.id as string;

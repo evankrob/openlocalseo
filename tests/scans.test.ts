@@ -1,10 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { apiCalls, creditLedger, scanPoints, scanResults, scans, workspaces } from "@/worker/db/schema";
+import { apiCalls, scanPoints, scanResults, scans } from "@/worker/db/schema";
 import { createScan } from "@/worker/scans/service";
 import { reapStaleScans } from "@/worker/scans/process";
 import { computeMetrics } from "@/shared/metrics";
-import { getBalance, grantCredits } from "@/worker/billing/credits";
 import { MockDataForSeo } from "@/worker/dataforseo/mock";
 import type { DataForSeoProvider, ProviderScope } from "@/worker/dataforseo/types";
 import { wrapProvider } from "./helpers/gbp";
@@ -23,7 +22,7 @@ describe("scan pipeline (standard queue, mock provider)", () => {
     const { trackerId } = await seedTracker(h.db, ws);
 
     const { scanId, quote } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
-    expect(quote).toMatchObject({ points: 25, providerCostUsd: 0.015, credits: 0 });
+    expect(quote).toMatchObject({ points: 25, providerCostUsd: 0.015, chargedUsd: 0.015 });
     expect((await getScan(h.db, scanId)).status).toBe("queued");
 
     await h.queue.drain(h.deps);
@@ -102,7 +101,7 @@ describe("scan pipeline (standard queue, mock provider)", () => {
 
   it("keeps tenants apart: another workspace cannot scan this tracker", async () => {
     const ws = await seedWorkspace(h.db);
-    await seedWorkspace(h.db, 0, "ws-2");
+    await seedWorkspace(h.db, "ws-2");
     const { trackerId } = await seedTracker(h.db, ws);
     await expect(createScan(h.deps, asWorkspaceId("ws-2"), trackerId, { trigger: "manual" })).rejects.toMatchObject({ code: "NOT_FOUND" });
   });
@@ -169,40 +168,37 @@ describe("failure handling", () => {
     expect(scan.atrp).toBe(computeMetrics(done.map((p) => p.rank)).atrp);
   });
 
-  it("fails the scan and refunds the hold when the post step errors", async () => {
+  it("fails the scan when the post step errors", async () => {
     const broken = (clock: { now: number }, target?: ProviderScope): DataForSeoProvider =>
       wrapProvider(new MockDataForSeo({ now: () => clock.now, target }), {
         postTasks: async () => { throw new Error("DataForSEO HTTP 401"); },
       });
-    h = await createHarness({ env: { BILLING_MODE: "hosted" }, provider: broken });
-    const ws = await seedWorkspace(h.db, 500);
+    h = await createHarness({ provider: broken });
+    const ws = await seedWorkspace(h.db);
     const { trackerId } = await seedTracker(h.db, ws);
     const { scanId } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
-    expect(await getBalance(h.db, ws)).toBe(500 - 20); // 25 pts: $0.015 * 1.28 -> 20 credits
     await h.queue.drain(h.deps);
     const scan = await getScan(h.db, scanId);
     expect(scan.status).toBe("failed");
     expect(scan.error).toContain("401");
-    expect(await getBalance(h.db, ws)).toBe(500);
+    expect(scan.costUsd).toBe(0);
   });
 
-  it("gives up on tasks DataForSEO never finishes, then fails and refunds", async () => {
-    h = await createHarness({ env: { BILLING_MODE: "hosted", POLL_INTERVAL_SECONDS: "600" }, mock: { delaysMs: { standard: 10 * 3600_000, priority: 1 } } });
-    const ws = await seedWorkspace(h.db, 500);
+  it("gives up on tasks DataForSEO never finishes, then fails and keeps the cost", async () => {
+    h = await createHarness({ env: { POLL_INTERVAL_SECONDS: "600" }, mock: { delaysMs: { standard: 10 * 3600_000, priority: 1 } } });
+    const ws = await seedWorkspace(h.db);
     const { trackerId } = await seedTracker(h.db, ws);
     const { scanId } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
     await h.queue.drain(h.deps);
     const scan = await getScan(h.db, scanId);
     expect(scan.status).toBe("failed");
     expect(scan.error).toMatch(/Timed out/);
-    // the tasks were posted (and billed upstream), so the cost is still charged
-    expect(await getBalance(h.db, ws)).toBe(500 - scan.billedCredits);
-    expect(scan.billedCredits).toBe(20);
+    // the tasks were posted (and billed upstream), so the cost is still recorded
+    expect(scan.costUsd).toBeCloseTo(0.015, 6);
   });
 
-  it("reaper stops scans stuck in an active state and refunds the unspent hold", async () => {
-    h = await createHarness({ env: { BILLING_MODE: "hosted" } });
-    const ws = await seedWorkspace(h.db, 500);
+  it("reaper stops scans stuck in an active state", async () => {
+    const ws = await seedWorkspace(h.db);
     const { trackerId } = await seedTracker(h.db, ws);
     const { scanId } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
     h.queue.messages = []; // the consumer never ran
@@ -210,7 +206,6 @@ describe("failure handling", () => {
     h.clock.now += 7 * 3600_000;
     expect(await reapStaleScans(h.deps)).toBe(1);
     expect((await getScan(h.db, scanId)).status).toBe("failed");
-    expect(await getBalance(h.db, ws)).toBe(500);
   });
 });
 
@@ -225,65 +220,18 @@ describe("target matching", () => {
 
 });
 
-describe("hosted credits", () => {
-  beforeEach(async () => {
-    h = await createHarness({ env: { BILLING_MODE: "hosted" } });
-  });
-
-  it("holds the marked-up estimate, then settles on the real cost", async () => {
-    const ws = await seedWorkspace(h.db, 1000);
+describe("cost tracking", () => {
+  it("records the real cost on the scan; nothing is held or charged by the app", async () => {
+    const ws = await seedWorkspace(h.db);
     const { trackerId } = await seedTracker(h.db, ws, { gridSize: 7 });
     const { scanId, quote } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
-    // 49 points * $0.0006 = $0.0294; * 1.28 = $0.037632 -> 38 credits
-    expect(quote).toMatchObject({ providerCostUsd: 0.0294, credits: 38, chargedUsd: 0.037632 });
-    expect(await getBalance(h.db, ws)).toBe(962);
-    await h.queue.drain(h.deps);
-    const scan = await getScan(h.db, scanId);
-    expect(scan.billedCredits).toBe(38);
-    expect(await getBalance(h.db, ws)).toBe(962);
-    const ledger = await h.db.select().from(creditLedger).where(eq(creditLedger.workspaceId, ws));
-    expect(ledger.map((l) => [l.reason, l.delta])).toEqual([["scan_hold", -38]]);
-  });
-
-  it("rejects a scan the balance cannot cover and leaves nothing behind", async () => {
-    const ws = await seedWorkspace(h.db, 10);
-    const { trackerId } = await seedTracker(h.db, ws, { gridSize: 7 });
-    await expect(createScan(h.deps, ws, trackerId, { trigger: "manual" })).rejects.toMatchObject({ code: "INSUFFICIENT_CREDITS" });
-    expect(await h.db.select().from(scans)).toHaveLength(0);
-    expect(await h.db.select().from(scanPoints)).toHaveLength(0);
-    expect(await getBalance(h.db, ws)).toBe(10);
-  });
-
-  it("two concurrent scans cannot both spend one balance", async () => {
-    const ws = await seedWorkspace(h.db, 50);
-    const a = await seedTracker(h.db, ws, { gridSize: 7 });
-    const b = await seedTracker(h.db, ws, { gridSize: 7 });
-    const results = await Promise.allSettled([
-      createScan(h.deps, ws, a.trackerId, { trigger: "manual" }),
-      createScan(h.deps, ws, b.trackerId, { trigger: "manual" }),
-    ]);
-    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    expect(await getBalance(h.db, ws)).toBe(12);
-  });
-
-  it("grants credits and records them in the ledger", async () => {
-    const ws = await seedWorkspace(h.db, 0);
-    await grantCredits(h.db, ws, 250, "topup");
-    const row = first(await h.db.select().from(workspaces).where(eq(workspaces.id, ws)), "the workspace row");
-    expect(row.creditBalance).toBe(250);
-  });
-});
-
-describe("BYOK mode", () => {
-  it("records cost but never touches credits", async () => {
-    const ws = await seedWorkspace(h.db, 0);
-    const { trackerId } = await seedTracker(h.db, ws);
-    const { scanId } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
+    // 49 points * $0.0006 = $0.0294, no markup
+    expect(quote).toMatchObject({ providerCostUsd: 0.0294, chargedUsd: 0.0294 });
     await h.queue.drain(h.deps);
     const scan = await getScan(h.db, scanId);
     expect(scan.costUsd).toBeGreaterThan(0);
     expect(scan.reservedCredits).toBe(0);
-    expect(await h.db.select().from(creditLedger)).toHaveLength(0);
+    expect(scan.billedCredits).toBe(0);
   });
 });
 

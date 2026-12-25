@@ -1,20 +1,13 @@
-import { and, eq, gt, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, gt, gte, isNull, ne } from "drizzle-orm";
 import { formatLocationCoordinate } from "@/shared/grid";
-import {
-  applyMarkupUsd,
-  creditsForProviderUsd,
-  estimateScanCostUsd,
-  type QueueMode,
-} from "@/shared/pricing";
+import { estimateScanCostUsd, type QueueMode } from "@/shared/pricing";
 import { AppError } from "@/shared/errors";
 import { asScanId, type ScanId, type TrackerId, type WorkspaceId } from "@/shared/ids";
 import type { AppConfig } from "../config";
 import type { Db } from "../db";
 import { businesses, scans, trackers } from "../db/schema";
-import { refundCredits } from "../billing/credits";
-import { withCreditHold } from "../billing/spend";
 import { assertNotDemo } from "../demo/guard";
-import { newId, nowIso } from "../lib";
+import { errorForLog, newId, nowIso } from "../lib";
 import type { ScanQueue } from "./jobs";
 import { planTrackerGrid, rulesOf } from "./skip";
 import { insertPoints } from "./sql";
@@ -40,37 +33,28 @@ export type ScanQuote = {
   queueMode: QueueMode;
   /** What DataForSEO will charge (upper bound), in USD. */
   providerCostUsd: number;
-  /** What this workspace pays: provider cost, plus markup in hosted mode. */
+  /** What the scan will cost on your DataForSEO account (upper bound); same as providerCostUsd. */
   chargedUsd: number;
-  /** Hosted only: credits held for the scan; 0 in BYOK mode. */
-  credits: number;
 };
 
-export function quoteScan(
-  config: Pick<AppConfig, "billingMode" | "markup">,
-  gridSize: number,
-  queueMode: QueueMode,
-): ScanQuote {
-  return quoteScanPoints(config, gridSize * gridSize, 0, queueMode);
+export function quoteScan(gridSize: number, queueMode: QueueMode): ScanQuote {
+  return quoteScanPoints(gridSize * gridSize, 0, queueMode);
 }
 
 /** The quote for a grid after skipping: `scannablePoints` are charged, `skippedPoints` are free. */
 export function quoteScanPoints(
-  config: Pick<AppConfig, "billingMode" | "markup">,
   scannablePoints: number,
   skippedPoints: number,
   queueMode: QueueMode,
 ): ScanQuote {
   const providerCostUsd = estimateScanCostUsd(scannablePoints, queueMode);
-  const hosted = config.billingMode === "hosted";
   return {
     points: scannablePoints,
     gridPoints: scannablePoints + skippedPoints,
     skippedPoints,
     queueMode,
     providerCostUsd,
-    chargedUsd: hosted ? applyMarkupUsd(providerCostUsd, config.markup) : providerCostUsd,
-    credits: hosted ? creditsForProviderUsd(providerCostUsd, config.markup) : 0,
+    chargedUsd: providerCostUsd,
   };
 }
 
@@ -84,18 +68,23 @@ export type CreateScanOptions = {
    * scan someone just ran (a lost answer, a second tab, another person).
    */
   lastSeenScanId?: ScanId | null;
+  /**
+   * For callers that did not say what they last saw (MCP): refuse when the
+   * tracker already has a scan newer than this, unless `lastSeenScanId` is given.
+   */
+  noScanSince?: Date;
 };
 
 const ACTIVE = ["queued", "posting", "polling"] as const;
 
-/** Creates a scan for a tracker, holds credits (hosted) and queues it. */
+/** Creates a scan for a tracker and queues it. */
 export async function createScan(
   deps: ScanDeps,
   workspaceId: WorkspaceId,
   trackerId: TrackerId,
   options: CreateScanOptions,
 ): Promise<{ scanId: ScanId; quote: ScanQuote }> {
-  const { db, queue, config } = deps;
+  const { db, queue } = deps;
   const [tracker] = await db
     .select()
     .from(trackers)
@@ -122,7 +111,7 @@ export async function createScan(
     throw new AppError("VALIDATION_ERROR", "Every point in this grid would be skipped, so there is nothing to scan. Include some points or change the grid.");
   }
 
-  const quote = quoteScanPoints(config, summary.scannablePoints, summary.skippedPoints, tracker.queueMode);
+  const quote = quoteScanPoints(summary.scannablePoints, summary.skippedPoints, tracker.queueMode);
   if (options.maxCostUsd !== undefined && quote.chargedUsd > options.maxCostUsd) {
     throw new AppError(
       "COST_CEILING_EXCEEDED",
@@ -152,7 +141,6 @@ export async function createScan(
       totalPoints: summary.scannablePoints,
       skippedPoints: summary.skippedPoints,
       estimatedCostUsd: quote.providerCostUsd,
-      reservedCredits: quote.credits,
       createdAt: nowIso(deps.now?.()),
     });
   } catch (error) {
@@ -163,35 +151,28 @@ export async function createScan(
     throw error;
   }
 
-  let held = false;
+  let sending = false;
   try {
     // Checked after the insert: this row now blocks other starts, so none can slip in between.
     if (options.lastSeenScanId !== undefined) await assertNoUnseenScan(db, trackerId, scanId, options.lastSeenScanId);
+    else if (options.noScanSince) await assertNoScanSince(db, trackerId, scanId, options.noScanSince);
     await insertPoints(
       db,
       scanId,
       planned.map((p) => ({ id: newId(), row: p.row, col: p.col, lat: p.lat, lng: p.lng, skipReason: p.skip })),
     );
-    await withCreditHold(
-      db,
-      workspaceId,
-      { billingMode: config.billingMode, credits: quote.credits, scope: "scan", refId: scanId },
-      async () => {
-        held = true;
-        await queue.send({ type: "post", scanId });
-      },
-    );
+    sending = true;
+    await queue.send({ type: "post", scanId });
   } catch (error) {
     // Nothing was paid yet: remove the scan, so it does not block the tracker until it times out.
-    if (!held) {
+    if (!sending) {
       await db.delete(scans).where(eq(scans.id, scanId));
       throw error;
     }
     const removed = await db.delete(scans).where(and(eq(scans.id, scanId), eq(scans.status, "queued"))).returning({ id: scans.id });
     // The message got through after all and is being worked on: the scan did start.
     if (removed.length === 0) return { scanId, quote };
-    if (quote.credits > 0) await refundCredits(db, workspaceId, quote.credits, scanId);
-    console.error("scan.queue-failed", { scanId, message: error instanceof Error ? error.message : "unknown error" });
+    console.error("scan.queue-failed", { scanId, error: errorForLog(error) });
     throw new AppError("UPSTREAM_UNAVAILABLE", "The scan could not be started, and nothing was charged. Try again in a moment.");
   }
   return { scanId, quote };
@@ -207,6 +188,21 @@ async function assertNoUnseenScan(db: Db, trackerId: TrackerId, ownScanId: ScanI
     .limit(1);
   if (unseen) {
     throw new AppError("SCAN_IN_PROGRESS", "This tracker was scanned since this page last updated, so no new scan was started. Check the latest scan first.");
+  }
+}
+
+async function assertNoScanSince(db: Db, trackerId: TrackerId, ownScanId: ScanId, since: Date) {
+  const [recent] = await db
+    .select({ id: scans.id, status: scans.status, createdAt: scans.createdAt })
+    .from(scans)
+    .where(and(eq(scans.trackerId, trackerId), ne(scans.id, ownScanId), gte(scans.createdAt, since.toISOString())))
+    .orderBy(desc(scans.createdAt))
+    .limit(1);
+  if (recent) {
+    throw new AppError(
+      "SCAN_IN_PROGRESS",
+      `This tracker already has a recent scan (${recent.id}, ${recent.status}, started ${recent.createdAt}), so no new one was started and nothing was charged. Read it with get_scan. Only if the user wants to pay for another one, call again with lastSeenScanId "${recent.id}".`,
+    );
   }
 }
 

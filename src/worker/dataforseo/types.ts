@@ -34,8 +34,8 @@ export type ProviderScope = {
 
 declare const spendBrand: unique symbol;
 /**
- * Proof that the decision to spend was made: hosted mode holds credits first,
- * BYOK mode spends the user's own key. Minted only in `billing/spend.ts`.
+ * Proof that the decision to spend was made (work admitted under its cost
+ * ceiling, spending the operator's own key). Minted only in `billing/spend.ts`.
  */
 export type SpendAuthorization = { readonly [spendBrand]: true };
 

@@ -8,10 +8,6 @@ export class ApiError extends Error {
   }
 }
 
-const WORKSPACE_KEY = "olseo_workspace";
-export const getWorkspaceId = () => localStorage.getItem(WORKSPACE_KEY);
-export const setWorkspaceId = (id: string) => localStorage.setItem(WORKSPACE_KEY, id);
-
 /** Error pages from a proxy or a crashed server are HTML, not JSON. */
 function parse(text: string, res: Response) {
   if (!text) return null;
@@ -29,13 +25,9 @@ const TIMEOUT_MS = { read: 30_000, write: 60_000 };
 export const isUnanswered = (error: unknown) => error instanceof ApiError && error.status === 0;
 
 export async function api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
-  const workspace = getWorkspaceId();
-  const request = {
+  const request: RequestInit = {
     method,
-    headers: {
-      ...(body !== undefined ? { "content-type": "application/json" } : {}),
-      ...(workspace ? { "x-workspace-id": workspace } : {}),
-    },
+    headers: body !== undefined ? { "content-type": "application/json" } : {},
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(method === "GET" ? TIMEOUT_MS.read : TIMEOUT_MS.write),
   };

@@ -3,17 +3,17 @@ import type { Geocoder } from "../geocode";
 //   queued -> posting -> polling -> completed | failed
 // "post" submits every grid point (or fans out live searches), "collect" /
 // "live" jobs fetch results for a chunk of points, and whichever job
-// finishes the last point finalizes the scan (metrics, credit settlement).
+// finishes the last point finalizes the scan (metrics, alerts, webhook).
 // Every step is idempotent: queue messages can be delivered twice. Work that
 // costs money is claimed before the paid call and its result is saved together
 // with its cost, so a repeated or half-finished job never pays again.
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { computeMetrics, normalizeRank } from "@/shared/metrics";
 import type { BatchItem } from "drizzle-orm/batch";
-import { creditsForProviderUsd, roundUsd } from "@/shared/pricing";
-import { chargeOverage, refundCredits } from "../billing/credits";
+import { roundUsd } from "@/shared/pricing";
 import { billedProviderFor, providerScope } from "../billing/spend";
 import { createAlertsSafely } from "../alerts";
+import { enqueueScanCompletedSafely, handleWebhookJob } from "../webhooks";
 import type { Db } from "../db";
 import { batchRaw, execBatch } from "../db/raw";
 import { apiCalls, businesses, scanPoints, scanResults, scans, trackers } from "../db/schema";
@@ -22,6 +22,7 @@ import { MAX_TASKS_PER_POST } from "../dataforseo/types";
 import { handleGbpJob } from "../gbp/process";
 import { chunk, newId, nowIso } from "../lib";
 import type { WebhookSender } from "../notify";
+import type { SignedWebhookSender } from "../notify/signed";
 import type { RateLimiter } from "../ratelimit";
 import { ABANDONED_AFTER_SECONDS, ABANDONED_MESSAGE, COLLECT_CHUNK, LIVE_CHUNK, type ScanJob } from "./jobs";
 import { businessKey, isTargetBusiness } from "./match";
@@ -44,6 +45,8 @@ export type ProcessDeps = ScanDeps & {
   geocode?: Geocoder;
   /** Alert webhook sender. Unset (tests, local dev) = no outbound notifications. */
   notify?: WebhookSender;
+  /** Signed scan webhook sender (scan.completed). Unset (tests, local scripts) = never sent. */
+  webhookSender?: SignedWebhookSender;
   /** Workers ExecutionContext.waitUntil, to let a notification outlive the job. */
   waitUntil?: (promise: Promise<unknown>) => void;
   /** Request throttling for the HTTP API and MCP. Unset (tests, queue consumer) = no limits. */
@@ -65,6 +68,8 @@ export async function handleScanJob(deps: ProcessDeps, job: ScanJob): Promise<vo
     case "gbp_snapshot":
     case "gbp_reviews_collect":
       return handleGbpJob(deps, job);
+    case "webhook_deliver":
+      return handleWebhookJob(deps, job);
   }
 }
 
@@ -166,7 +171,7 @@ async function handlePost(deps: ProcessDeps, scanId: string, check = false) {
   for (const group of chunk(points, MAX_TASKS_PER_POST)) {
     let result;
     try {
-      result = await billedProviderFor(deps, scan, business && providerScope(business)).postTasks({
+      result = await billedProviderFor(deps, business ? providerScope(business) : undefined).postTasks({
         keyword: scan.keyword,
         searchType: scan.searchType,
         coordinates: group.map((p) => pointCoordinate(p, scan.zoom)),
@@ -340,7 +345,7 @@ async function handleLive(deps: ProcessDeps, scanId: string, pointIds: string[],
         depth: scan.depth,
       };
       try {
-        const result = await billedProviderFor(deps, scan, providerScope(business)).liveSearch(input);
+        const result = await billedProviderFor(deps, providerScope(business)).liveSearch(input);
         costUsd += result.billing.costUsd;
         billed++;
         const { rank, rows } = interpretResults(point, result.items, business);
@@ -464,7 +469,7 @@ async function finalizeIfDone(deps: ProcessDeps, scanId: string) {
       ? `${failedCount} of ${points.length} points failed (${firstError ?? "unknown error"}); metrics cover the ${completed.length} that completed`
       : null;
 
-  // Only one finalizer wins this transition and settles the credits.
+  // Only one finalizer wins this transition (alerts and webhook fire once).
   const won = await db
     .update(scans)
     .set({
@@ -481,46 +486,36 @@ async function finalizeIfDone(deps: ProcessDeps, scanId: string) {
     .returning({ id: scans.id, costUsd: scans.costUsd });
   const [winner] = won;
   if (!winner) return;
-  await settleCredits(deps, scan, winner.costUsd);
-  // Inside the same once-only step as settlement; never fails the scan.
-  if (succeeded) await createAlertsSafely(deps, scanId, failedCount);
+  // Inside the once-only finalize step; never fails the scan.
+  if (succeeded) {
+    await createAlertsSafely(deps, scanId, failedCount);
+    // Queues the signed scan.completed webhook (failed scans never fire); never fails the scan.
+    await enqueueScanCompletedSafely(deps, scanId);
+  }
 }
 
-/** Bills the real cost against the hold: refund the unused part, or charge the overage. */
-export async function settleCredits(deps: ProcessDeps, scan: ScanRow, costUsd: number) {
-  if (deps.config.billingMode !== "hosted" || scan.reservedCredits === 0) return;
-  const billed = creditsForProviderUsd(costUsd, deps.config.markup);
-  await deps.db.update(scans).set({ billedCredits: billed }).where(eq(scans.id, scan.id));
-  if (billed < scan.reservedCredits) await refundCredits(deps.db, scan.workspaceId, scan.reservedCredits - billed, scan.id);
-  else if (billed > scan.reservedCredits) await chargeOverage(deps.db, scan.workspaceId, billed - scan.reservedCredits, scan.id);
-}
+/** Scans per statement when their points are failed: D1 allows 100 parameters. */
+const REAP_BATCH = 50;
 
 /**
  * Cron safety net: fails scans stuck in an active state (a crashed consumer,
- * a message that exhausted its retries) and returns unspent credits.
+ * a message that exhausted its retries).
  */
 export async function reapStaleScans(deps: ProcessDeps, olderThanSeconds = 6 * 3600): Promise<number> {
   const cutoff = new Date((deps.now?.() ?? new Date()).getTime() - olderThanSeconds * 1000).toISOString();
-  const stale = await deps.db
-    .select()
-    .from(scans)
-    .where(and(inArray(scans.status, ["queued", "posting", "polling"]), lt(scans.createdAt, cutoff)));
-  let reaped = 0;
-  for (const scan of stale) {
-    const won = await deps.db
-      .update(scans)
-      .set({ status: "failed", error: "Scan timed out and was stopped", completedAt: nowIso(deps.now?.()) })
-      .where(and(eq(scans.id, scan.id), inArray(scans.status, ["queued", "posting", "polling"])))
-      .returning({ costUsd: scans.costUsd });
-    const [winner] = won;
-    if (!winner) continue;
+  // All at once, not scan by scan: after an outage there can be a whole day of them (see SCANS_PER_TICK).
+  const reaped = await deps.db
+    .update(scans)
+    .set({ status: "failed", error: "Scan timed out and was stopped", completedAt: nowIso(deps.now?.()) })
+    .where(and(inArray(scans.status, ["queued", "posting", "polling"]), lt(scans.createdAt, cutoff)))
+    .returning({ id: scans.id });
+  for (let i = 0; i < reaped.length; i += REAP_BATCH) {
+    const ids = reaped.slice(i, i + REAP_BATCH).map((s) => s.id);
     await deps.db
       .update(scanPoints)
       .set({ status: "failed", error: "Scan timed out" })
-      .where(and(eq(scanPoints.scanId, scan.id), inArray(scanPoints.status, ["pending", "posted"])));
-    await settleCredits(deps, scan, winner.costUsd);
-    reaped++;
+      .where(and(inArray(scanPoints.scanId, ids), inArray(scanPoints.status, ["pending", "posted"])));
   }
-  return reaped;
+  return reaped.length;
 }
 

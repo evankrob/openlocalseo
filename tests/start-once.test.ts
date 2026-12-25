@@ -4,7 +4,7 @@ import { eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "@/worker/app";
 import { MockDataForSeo } from "@/worker/dataforseo/mock";
-import { apiCalls, businesses, gbpSnapshots, scans, trackers } from "@/worker/db/schema";
+import { apiCalls, businesses, gbpSnapshots, scans, trackers, webhookDeliveries } from "@/worker/db/schema";
 import { asBusinessId, asTrackerId } from "@/shared/ids";
 import { runDailyTick } from "@/worker/cron";
 import { runDueSchedules } from "@/worker/scans/schedule";
@@ -14,7 +14,7 @@ import { seedBusiness } from "./helpers/gbp";
 import { createHarness, seedTracker, seedWorkspace, type Harness } from "./helpers/harness";
 import { business, client, origin } from "./helpers/http";
 
-const noauth = { env: { BILLING_MODE: "byok", AUTH_MODE: "local_noauth" } } as const;
+const noauth = { env: { AUTH_MODE: "local_noauth" } } as const;
 const DUE = "2026-10-14T00:00:00.000Z";
 
 async function setup() {
@@ -181,6 +181,20 @@ describe("monthly schedule", () => {
     await runDailyTick(h.deps);
     expect((await scanRows(h)).map((s) => s.trackerId).sort()).toEqual(["a", "c"]);
     expect(await h.db.select().from(gbpSnapshots)).toHaveLength(1);
+  });
+
+  it("still sends lost webhook events when starting scans fails", async () => {
+    const h = await createHarness();
+    const ws = await seedWorkspace(h.db);
+    const { trackerId } = await seedTracker(h.db, ws, { gridSize: 3 });
+    const { scanId } = await createScan(h.deps, ws, trackerId, { trigger: "manual" });
+    await h.queue.drain(h.deps);
+    const old = "2026-10-14T00:00:00.000Z";
+    await h.db.insert(webhookDeliveries).values({ id: "lost", workspaceId: ws, scanId, event: "scan.completed", payload: "{}", status: "pending", createdAt: old, updatedAt: old });
+    await h.db.update(trackers).set({ scheduleFrequency: "monthly", nextRunAt: DUE });
+    await h.db.run(sql.raw("CREATE TRIGGER outage BEFORE INSERT ON scans BEGIN SELECT RAISE(ABORT, 'outage'); END"));
+    await runDailyTick(h.deps);
+    expect(h.queue.messages.map((m) => m.job)).toEqual([{ type: "webhook_deliver", deliveryId: "lost", attempt: 1 }]);
   });
 
   it("ends a scan stuck since last month before starting this month's", async () => {

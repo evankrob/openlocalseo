@@ -1,7 +1,7 @@
 import { SCAN_HISTORY_LIMIT } from "@/shared/limits";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useLocation, useNavigate, useOutletContext, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useOutletContext, useParams, useSearchParams } from "react-router-dom";
 import { EMPTY_OVERRIDES, NO_EXCLUSION, SERVICE_AREA_BUFFER_M, setCellOverride, type Exclusion, type SkipOverrides } from "@/shared/skip/plan";
 import { SHORE_TOLERANCE_M } from "@/shared/skip/water";
 import { del, get, isUnanswered, patch, post } from "../lib/api";
@@ -18,6 +18,8 @@ import { statusTone } from "./Dashboard";
 import { PageHeader } from "./shell";
 
 const ACTIVE = ["queued", "posting", "polling"];
+const TABS = ["latest", "history", "compare", "points", "share", "settings"] as const;
+type Tab = (typeof TABS)[number];
 
 export function toViewData(d: ScanDetail): ScanViewData {
   return {
@@ -77,7 +79,9 @@ export function TrackerDetail() {
   const nav = useNavigate();
   // Set by the New grid page when the grid was saved but its first scan did not start.
   const scanError = (useLocation().state as { scanError?: string } | null)?.scanError;
-  const [tab, setTab] = useState<"latest" | "history" | "compare" | "points" | "share" | "settings">("latest");
+  // `?tab=share` etc. opens a tab directly (the Rank grids row menu links here).
+  const [params] = useSearchParams();
+  const [tab, setTab] = useState<Tab>(() => TABS.find((t) => t === params.get("tab")) ?? "latest");
 
   const tracker = useQuery({ queryKey: ["tracker", id], queryFn: () => get<TrackerSummary>(`/trackers/${id}`) });
   const scans = useQuery({
@@ -90,11 +94,10 @@ export function TrackerDetail() {
   const latest = completed[0];
 
   const refresh = () => { qc.invalidateQueries({ queryKey: ["trackers"] }); return qc.invalidateQueries({ queryKey: ["tracker", id] }); };
-  const hosted = me.config.billingMode === "hosted";
   const gridSize = tracker.data?.gridSize;
   const queueMode = tracker.data?.queueMode;
   // Server quote for this tracker's next scan: the same skip plan + quoteScanPoints that createScan
-  // uses for the hold, so skipped points (water, outside area, user) are never in the price.
+  // checks against the cost ceiling, so skipped points (water, outside area, user) are never in the price.
   const quote = useQuery({
     queryKey: ["tracker", id, "skip-plan"],
     queryFn: () => get<SkipPreview>(`/trackers/${id}/skip-plan`),
@@ -104,7 +107,6 @@ export function TrackerDetail() {
     refetchInterval: (query) => (query.state.status === "error" ? 15_000 : false),
     select: (plan): ScanQuote => plan.quote,
   });
-  const usage = useQuery({ queryKey: ["usage"], queryFn: () => get<{ credits: { balance: number } | null }>("/usage"), enabled: hosted });
   // The quote the user sees is also the approved ceiling, so the charge cannot be higher.
   const run = useMutation({
     // The newest scan on this page goes along: if there is a newer one, the server starts (and charges) nothing.
@@ -118,7 +120,6 @@ export function TrackerDetail() {
   const t = tracker.data;
   const demo = t.business.isDemo;
   const q = quote.data;
-  const balance = usage.data?.credits?.balance ?? null;
 
   return (
     <>
@@ -128,10 +129,10 @@ export function TrackerDetail() {
         actions={demo ? undefined :
           <div className="flex w-full flex-col gap-1.5 sm:w-auto sm:items-end" data-testid="run-scan">
             <Button className="max-w-full whitespace-normal" disabled={!!active || run.isPending || !q || !scans.data} onClick={() => q && run.mutate(q.chargedUsd)}>
-              {active ? "Scan running" : q ? `Run scan now · ${chargeLabel(q, me.config.billingMode)}` : "Run scan now"}
+              {active ? "Scan running" : q ? `Run scan now · ${chargeLabel(q)}` : "Run scan now"}
             </Button>
             <p className="max-w-sm text-xs text-muted-foreground sm:text-right" data-testid="run-scan-estimate">
-              {q ? scanBreakdown(q, me.config.billingMode, balance, me.config.dataMode)
+              {q ? scanBreakdown(q, me.config.dataMode)
                 : quote.isError ? `Cost unavailable (could not get a quote). ${t.gridSize * t.gridSize} points on the ${t.queueMode} queue; try again shortly.`
                 : "Getting the cost estimate..."}
             </p>
@@ -163,7 +164,7 @@ export function TrackerDetail() {
       {tab === "compare" && scans.data && <CompareView scans={completed} />}
       {tab === "points" && <GridPoints tracker={t} onSaved={refresh} />}
       {tab === "share" && <Share trackerId={id} admin={me.workspace.role !== "member"} />}
-      {tab === "settings" && <Schedule tracker={t} onSaved={refresh} onArchived={() => nav("/")} hosted={hosted} admin={me.workspace.role !== "member"} />}
+      {tab === "settings" && <Schedule tracker={t} onSaved={refresh} onArchived={() => nav("/")} admin={me.workspace.role !== "member"} />}
     </>
   );
 }
@@ -387,7 +388,7 @@ function Share({ trackerId, admin }: { trackerId: string; admin: boolean }) {
   );
 }
 
-function Schedule({ tracker, onSaved, onArchived, hosted, admin }: { tracker: TrackerSummary; onSaved: () => void; onArchived: () => void; hosted: boolean; admin: boolean }) {
+function Schedule({ tracker, onSaved, onArchived, admin }: { tracker: TrackerSummary; onSaved: () => void; onArchived: () => void; admin: boolean }) {
   const [monthly, setMonthly] = useState(tracker.scheduleFrequency === "monthly");
   const [day, setDay] = useState(tracker.scheduleDay);
   const [queue, setQueue] = useState(tracker.queueMode);
@@ -402,7 +403,7 @@ function Schedule({ tracker, onSaved, onArchived, hosted, admin }: { tracker: Tr
         <Field label="Day of month"><Select disabled={!monthly} value={day} onChange={(e) => setDay(Number(e.target.value))}>{Array.from({ length: 28 }, (_, i) => i + 1).map((d) => <option key={d}>{d}</option>)}</Select></Field>
         <Field label="Queue"><Select value={queue} onChange={(e) => setQueue(e.target.value as typeof queue)}><option value="standard">Standard</option><option value="priority">Priority</option><option value="live">Live</option></Select></Field>
         <div className="md:col-span-3 space-y-2">
-          <p className="text-xs text-muted-foreground">{tracker.nextRunAt && monthly ? `Next scan: ${fmtDateUtc(tracker.nextRunAt)}.` : "Not scheduled."}{hosted ? " Scheduled scans use your credits; a failed run because of low credits shows in the history." : ""} Grid size, radius and zoom can&rsquo;t change on an existing tracker, so history stays comparable. Create a new grid for a different shape.</p>
+          <p className="text-xs text-muted-foreground">{tracker.nextRunAt && monthly ? `Next scan: ${fmtDateUtc(tracker.nextRunAt)}.` : "Not scheduled."} Grid size, radius and zoom can&rsquo;t change on an existing tracker, so history stays comparable. Create a new grid for a different shape.</p>
           <ErrorNote error={save.error ?? archive.error} />
           <div className="flex flex-wrap items-center gap-2">
             <Button type="submit" disabled={save.isPending}>Save</Button>

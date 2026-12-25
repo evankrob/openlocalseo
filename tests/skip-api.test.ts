@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { at, must } from "@/shared/assert";
 import { createHarness, type Harness } from "./helpers/harness";
-import { client, mcpCall } from "./helpers/http";
+import { client, mcpCall, workspaceClient } from "./helpers/http";
 
 const rodanthe = { name: "Outer Banks Towel Rental", placeId: "ChIJdemoOuterBanks00001", lat: 35.6, lng: -75.47 };
 const raleigh = { name: "Capital City Plumbing", placeId: "ChIJdemoCapitalPlumb001", lat: 35.78, lng: -78.64 };
@@ -246,11 +246,9 @@ describe("skip rules over HTTP (local_noauth)", () => {
 
 describe("tenant isolation for the skip routes", () => {
   it("workspace B cannot preview, read or change workspace A's businesses and trackers", async () => {
-    const h = await createHarness({ env: { AUTH_MODE: "hosted" } });
+    const h = await createHarness({ env: { AUTH_MODE: "local_noauth" } });
     const a = client(h);
-    const b = client(h);
-    await a.call("POST", "/api/auth/signup", { email: "a@example.com", password: "correct horse battery" });
-    await b.call("POST", "/api/auth/signup", { email: "b@example.com", password: "another long password" });
+    const b = await workspaceClient(h);
     const biz = (await a.call("POST", "/api/businesses", { ...rodanthe, businessType: "service_area" })).json;
     const tracker = (await a.call("POST", "/api/trackers", coastalTracker(biz.id))).json;
     await a.call("PUT", `/api/businesses/${biz.id}/service-area`, { areas: [{ name: "Dare County", kind: "county" }] });

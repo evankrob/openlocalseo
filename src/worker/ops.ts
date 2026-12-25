@@ -23,7 +23,6 @@ export type FailedJob = {
   keyword: string | null;
   error: string | null;
   costUsd: number;
-  billedCredits: number;
   trigger: string;
   createdAt: string;
   completedAt: string | null;
@@ -64,7 +63,6 @@ export async function listFailedJobs(db: Db, workspaceId: string, now: Date = ne
       keyword: scan.keyword,
       error: scan.error,
       costUsd: scan.costUsd,
-      billedCredits: scan.billedCredits,
       trigger: scan.trigger,
       createdAt: scan.createdAt,
       completedAt: scan.completedAt,
@@ -79,7 +77,6 @@ export async function listFailedJobs(db: Db, workspaceId: string, now: Date = ne
       keyword: null,
       error: snapshot.error,
       costUsd: snapshot.costUsd,
-      billedCredits: snapshot.billedCredits,
       trigger: snapshot.trigger,
       createdAt: snapshot.takenAt,
       completedAt: snapshot.completedAt,
@@ -90,8 +87,8 @@ export async function listFailedJobs(db: Db, workspaceId: string, now: Date = ne
 }
 
 /**
- * Starts a NEW scan for the failed scan's tracker: fresh quote, fresh credit
- * hold, new DataForSEO tasks. The failed scan's task ids are never reused (they
+ * Starts a NEW scan for the failed scan's tracker: fresh quote and cost
+ * ceiling check, new DataForSEO tasks. The failed scan's task ids are never reused (they
  * may already have been billed).
  */
 export async function retryScan(deps: ProcessDeps, workspaceId: WorkspaceId, scanId: ScanId, options: Pick<CreateScanOptions, "maxCostUsd"> = {}) {

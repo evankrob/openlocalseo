@@ -4,8 +4,9 @@ import { Link, useOutletContext } from "react-router-dom";
 import { del, get, post, put } from "../lib/api";
 import { chargeLabel, fmtDateTime, fmtUsd } from "../lib/format";
 import type { AlertSettings, FailedJob, FailedJobs, Me, SkipPreview } from "../lib/types";
+import type { WebhookSettingsView } from "@/shared/webhooks";
 import { useEdits } from "../lib/use-edits";
-import { Button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, LoadError, Spinner, Table, Td, Textarea, Th } from "../components/ui";
+import { Badge, Button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, LoadError, Spinner, Table, Td, Textarea, Th } from "../components/ui";
 import { PageHeader } from "./shell";
 
 type Branding = { brandName: string | null; logoUrl: string | null; primaryColor: string | null; footerText: string | null; contactUrl: string | null; hideAttribution: boolean };
@@ -20,7 +21,8 @@ export function Settings() {
       {admin ? (
         <>
           <AlertSettingsCard />
-          <FailedJobsCard billingMode={me.config.billingMode} />
+          <ScanWebhookCard />
+          <FailedJobsCard />
           <BrandingCard />
           <KeysCard />
         </>
@@ -83,12 +85,91 @@ function AlertSettingsCard() {
   );
 }
 
-function FailedJobsCard({ billingMode }: { billingMode: "byok" | "hosted" }) {
+type TestResult = { url: string; delivered: boolean; statusCode: number | null; error: string | null };
+
+function ScanWebhookCard() {
+  const qc = useQueryClient();
+  const q = useQuery({ queryKey: ["webhook-settings"], queryFn: () => get<WebhookSettingsView>("/webhook-settings") });
+  const form = useEdits(q.data);
+  const [secret, setSecret] = useState("");
+  const [fresh, setFresh] = useState<string | null>(null);
+  const refresh = () => qc.invalidateQueries({ queryKey: ["webhook-settings"] });
+  const enabled = form.values?.enabled ?? false;
+  const url = form.values?.url ?? "";
+  const save = useMutation({
+    mutationFn: (sent: { edits: typeof form.edits; secret: string; generateSecret?: boolean }) =>
+      put<WebhookSettingsView>("/webhook-settings", { enabled, url, ...(sent.secret ? { secret: sent.secret } : {}), ...(sent.generateSecret ? { generateSecret: true } : {}) }),
+    onSuccess: async (r, sent) => {
+      setSecret((now) => (now === sent.secret ? "" : now));
+      setFresh(r.secret ?? null);
+      await refresh();
+      form.saved(sent.edits);
+    },
+  });
+  const test = useMutation({ mutationFn: () => post<TestResult>("/webhook-settings/test"), onSuccess: refresh });
+  if (!q.data) return <PendingCard title="Scan webhook" what="webhook settings" q={q} />;
+  const v = q.data;
+  // The test goes to the saved URL and secret, so it waits until edits are saved.
+  const dirty = enabled !== v.enabled || url !== (v.url ?? "") || secret !== "";
+  return (
+    <Card>
+      <CardHeader title="Scan webhook" description="POST a signed scan.completed JSON event to your endpoint when a scan finishes (manual or scheduled). Failed scans never fire. See the README for the payload and how to verify the signature." />
+      <form className="grid gap-4 p-5 md:grid-cols-2" onSubmit={(e) => { e.preventDefault(); if (!save.isPending) save.mutate({ edits: form.edits, secret }); }}>
+        <label className="flex min-h-11 items-center gap-2 text-sm md:col-span-2 md:min-h-0"><input type="checkbox" checked={enabled} onChange={(e) => form.set("enabled", e.target.checked)} /> Webhook on</label>
+        <Field className="md:col-span-2" label="Endpoint URL" hint="https on a public host. Leave empty to turn off.">
+          <Input type="url" value={url} onChange={(e) => form.set("url", e.target.value)} placeholder="https://example.com/hooks/openlocalseo" />
+        </Field>
+        <Field className="md:col-span-2" label="Signing secret" hint={v.secretMasked ? `Current: ${v.secretMasked}. Paste a new one (16+ characters) to replace it, or generate one.` : "Paste a secret (16+ characters) or generate one."}>
+          <div className="flex gap-2">
+            <Input type="password" autoComplete="off" value={secret} onChange={(e) => setSecret(e.target.value)} placeholder={v.secretMasked ?? "whsec_..."} />
+            <Button type="button" variant="outline" disabled={save.isPending} onClick={() => save.mutate({ edits: form.edits, secret, generateSecret: true })}>Generate</Button>
+          </div>
+        </Field>
+        {fresh && (
+          <div className="rounded-lg border border-success/40 bg-success/10 p-3 text-sm md:col-span-2">
+            <div className="font-medium">Copy this secret now; it is not shown again.</div>
+            <Input readOnly className="mt-2 font-mono text-xs" value={fresh} onFocus={(e) => e.currentTarget.select()} />
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2 md:col-span-2">
+          <Button type="submit" disabled={save.isPending}>Save webhook</Button>
+          <Button type="button" variant="outline" disabled={test.isPending || dirty || !v.url || !v.secretMasked} onClick={() => test.mutate()}>Send test event</Button>
+          {dirty && v.url ? (
+            <span className="text-sm text-muted-foreground">Save first: the test event goes to the saved URL.</span>
+          ) : test.data ? (
+            <span className="text-sm">{test.data.delivered ? `Test delivered to ${test.data.url} (HTTP ${test.data.statusCode})` : `Test to ${test.data.url} failed: ${test.data.error}`}</span>
+          ) : v.url ? (
+            <span className="text-sm text-muted-foreground">Sends sample data (not a real scan) to {v.url}.</span>
+          ) : null}
+        </div>
+        <div className="md:col-span-2"><ErrorNote error={save.error ?? test.error} /></div>
+      </form>
+      {v.deliveries.length > 0 && (
+        <Table stack>
+          <thead><tr><Th>Event</Th><Th>Status</Th><Th>Attempts</Th><Th>Last answer</Th><Th>When</Th></tr></thead>
+          <tbody>
+            {v.deliveries.map((d) => (
+              <tr key={d.id}>
+                <Td className="text-xs"><span className="font-mono">{d.event}</span>{d.test && <span className="ml-1 text-muted-foreground">(test)</span>}<div className="font-mono text-muted-foreground">{d.id}</div></Td>
+                <Td><Badge tone={d.status === "delivered" ? "success" : d.status === "failed" ? "danger" : "neutral"}>{d.status}</Badge></Td>
+                <Td label="Attempts" className="tabular-nums">{d.attempts}</Td>
+                <Td className="max-w-xs text-xs">{d.lastStatusCode ? `HTTP ${d.lastStatusCode}` : ""}{d.lastError ? ` ${d.lastError}` : ""}</Td>
+                <Td className="whitespace-nowrap text-xs">{fmtDateTime(d.updatedAt ?? d.createdAt)}</Td>
+              </tr>
+            ))}
+          </tbody>
+        </Table>
+      )}
+    </Card>
+  );
+}
+
+function FailedJobsCard() {
   const q = useQuery({ queryKey: ["failed-jobs"], queryFn: () => get<FailedJobs>("/ops/failed-jobs") });
   const jobs = q.data?.jobs ?? [];
   return (
     <Card>
-      <CardHeader title="Failed jobs" description="Scans and Google profile refreshes that failed in the last 30 days. Held credits are returned automatically. Retrying starts a new scan with a fresh cost estimate; it never reuses the failed scan's DataForSEO tasks." />
+      <CardHeader title="Failed jobs" description="Scans and Google profile refreshes that failed in the last 30 days. Retrying starts a new scan with a fresh cost estimate; it never reuses the failed scan's DataForSEO tasks." />
       <div className="px-5 pb-1 pt-3"><ErrorNote error={q.error} /></div>
       {!q.data ? (q.isLoading ? <div className="p-5"><Spinner /></div> : null) : jobs.length === 0 ? (
         <EmptyState title="No failed jobs" />
@@ -100,10 +181,10 @@ function FailedJobsCard({ billingMode }: { billingMode: "byok" | "hosted" }) {
               <tr key={`${j.kind}-${j.id}`}>
                 <Td>{j.businessName}<div className="text-xs text-muted-foreground">{j.kind === "scan" ? `Scan “${j.keyword}”` : "Google profile"}</div></Td>
                 <Td className="max-w-xs text-sm">{j.error ?? "Unknown error"}</Td>
-                <Td className="whitespace-nowrap tabular-nums">{fmtUsd(j.costUsd)}{j.billedCredits > 0 && <div className="text-xs text-muted-foreground">{j.billedCredits} credits</div>}</Td>
+                <Td className="whitespace-nowrap tabular-nums">{fmtUsd(j.costUsd)}</Td>
                 <Td className="whitespace-nowrap text-xs">{fmtDateTime(j.createdAt)}</Td>
                 <Td className="whitespace-nowrap text-right">
-                  <RetryJob job={j} billingMode={billingMode} />
+                  <RetryJob job={j} />
                 </Td>
               </tr>
             ))}
@@ -116,7 +197,7 @@ function FailedJobsCard({ billingMode }: { billingMode: "byok" | "hosted" }) {
 }
 
 /** A retry is a new paid scan, so the first press shows what it costs and the second one starts it. */
-function RetryJob({ job, billingMode }: { job: FailedJob; billingMode: "byok" | "hosted" }) {
+function RetryJob({ job }: { job: FailedJob }) {
   const qc = useQueryClient();
   const [asked, setAsked] = useState(false);
   const quote = useQuery({ queryKey: ["tracker", job.trackerId, "skip-plan"], queryFn: () => get<SkipPreview>(`/trackers/${job.trackerId}/skip-plan`), enabled: asked, select: (plan) => plan.quote });
@@ -130,7 +211,7 @@ function RetryJob({ job, billingMode }: { job: FailedJob; billingMode: "byok" | 
   return (
     <div className="space-y-1">
       {!asked ? <Button size="sm" variant="outline" onClick={() => setAsked(true)}>Retry</Button>
-        : <Button size="sm" disabled={!quote.data || retry.isPending} onClick={() => quote.data && retry.mutate(quote.data.chargedUsd)}>{quote.data ? `Start new scan · ${chargeLabel(quote.data, billingMode)}` : "Getting the cost..."}</Button>}
+        : <Button size="sm" disabled={!quote.data || retry.isPending} onClick={() => quote.data && retry.mutate(quote.data.chargedUsd)}>{quote.data ? `Start new scan · ${chargeLabel(quote.data)}` : "Getting the cost..."}</Button>}
       <ErrorNote error={retry.error ?? quote.error} />
     </div>
   );

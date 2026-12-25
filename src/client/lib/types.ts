@@ -23,8 +23,7 @@ export type ReviewPage = { reviews: ReviewView[]; nextCursor: string | null };
 export type Me = {
   user: { id: string; email: string };
   workspace: { id: string; name: string; role: "owner" | "admin" | "member" };
-  workspaces: Array<{ id: string; name: string; role: string }>;
-  config: { authMode: string; billingMode: "byok" | "hosted"; dataMode: "mock" | "live"; markup: number };
+  config: { authMode: string; dataMode: "mock" | "live" };
 };
 
 export type PointResults = {

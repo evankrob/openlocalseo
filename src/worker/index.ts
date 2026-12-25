@@ -15,7 +15,8 @@ export default {
     await handleQueueBatch(defaultResolveDeps(env, ctx), batch);
   },
 
-  // Daily Cron: reap stuck scans and snapshots, start the due monthly ones, prune old rows.
+  // Daily Cron: reap stuck scans and snapshots, start the due monthly ones,
+  // re-queue lost scan webhook events, prune old rows (see cron.ts).
   async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
     await runDailyTick(defaultResolveDeps(env));
   },

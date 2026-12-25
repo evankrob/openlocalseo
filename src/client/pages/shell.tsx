@@ -1,8 +1,8 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { BarChart3, Bell, Building2, KeyRound, LayoutGrid, LogOut, MapPin, PlusCircle } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { BarChart3, Bell, Building2, KeyRound, LayoutGrid, MapPin, PlusCircle } from "lucide-react";
 import type { ReactNode } from "react";
-import { Link, NavLink, Navigate, Outlet, useLocation } from "react-router-dom";
-import { ApiError, get, post, setWorkspaceId } from "../lib/api";
+import { Link, NavLink, Outlet } from "react-router-dom";
+import { ApiError, get } from "../lib/api";
 import { cn } from "../lib/cn";
 import type { Me } from "../lib/types";
 import { Badge, Button, Spinner } from "../components/ui";
@@ -27,14 +27,11 @@ const NAV = [
 
 export function Shell() {
   const me = useMe();
-  const qc = useQueryClient();
-  const location = useLocation();
-  // Only polls once the account has loaded (a 401 redirects to login first).
+  // Only polls once the account has loaded.
   const alerts = useAlerts(Boolean(me.data));
   const unread = alerts.data?.unreadCount ?? 0;
 
   if (me.isLoading) return <div className="grid h-full place-items-center"><Spinner className="size-6" /></div>;
-  if (me.error instanceof ApiError && me.error.status === 401) return <Navigate to="/login" replace state={{ from: location.pathname }} />;
   if (me.error || !me.data) {
     return (
       <div className="grid h-full place-items-center p-6 text-center">
@@ -46,26 +43,7 @@ export function Shell() {
       </div>
     );
   }
-  const { config, workspace, workspaces, user } = me.data;
-  const switcher = workspaces.length > 1 && (
-    <select
-      className="h-11 w-full min-w-0 rounded-md border border-input bg-card px-2 text-base md:h-auto md:py-1 md:text-xs"
-      value={workspace.id}
-      aria-label="Workspace"
-      onChange={(e) => { setWorkspaceId(e.target.value); qc.invalidateQueries(); }}
-    >
-      {workspaces.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
-    </select>
-  );
-  const signOut = config.authMode === "hosted" && (
-    <button
-      type="button"
-      className="flex min-h-11 shrink-0 items-center gap-1 whitespace-nowrap text-xs text-muted-foreground hover:text-foreground md:min-h-0"
-      onClick={async () => { await post("/auth/logout"); qc.clear(); window.location.assign("/login"); }}
-    >
-      <LogOut className="size-3" /> Sign out
-    </button>
-  );
+  const { config, workspace, user } = me.data;
 
   return (
     <div className="flex h-full flex-col md:flex-row">
@@ -74,7 +52,6 @@ export function Shell() {
           <Link to="/" className="flex items-center gap-2 py-3 text-base font-semibold md:p-4">
             <MapPin className="size-5 text-primary" /> OpenLocalSEO
           </Link>
-          <div className="flex min-w-0 items-center gap-3 md:hidden">{switcher}{signOut}</div>
         </div>
         {/* Phones show all six pages at once; a sideways-scrolling row hid half of them. */}
         <nav className="grid grid-cols-6 gap-0.5 px-1 pb-1 md:flex md:flex-col md:gap-1 md:px-2 md:pb-0">
@@ -91,9 +68,8 @@ export function Shell() {
           ))}
         </nav>
         <div className="mt-auto hidden space-y-2 border-t border-sidebar-border p-3 text-xs md:block">
-          {switcher || <div className="font-medium">{workspace.name}</div>}
+          <div className="font-medium">{workspace.name}</div>
           <div className="truncate text-muted-foreground">{user.email} &middot; {workspace.role}</div>
-          {signOut}
         </div>
       </aside>
       <main className="min-w-0 flex-1 overflow-auto">

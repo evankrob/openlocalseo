@@ -2,15 +2,20 @@
 // rank tier. No Google Maps API; tiles are OSM's (attribution is required).
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { rankLabel, rankTier } from "@/shared/rank";
 import { SKIP_REASON_LABEL, type SkipReason } from "@/shared/skip/plan";
 import { cn } from "../lib/cn";
+import { focusedPin, PIN_MAX, pinSize, wirePins, type PinControl } from "../lib/pins";
 
 export type MapPoint = {
   id: string;
   lat: number;
   lng: number;
+  /** Grid position, for the spoken name of the pin. */
+  row?: number;
+  col?: number;
   rank: number | null;
   status?: string;
   /** Why a "skipped" point was not scanned. */
@@ -37,25 +42,38 @@ function cardHtml(card: NonNullable<MapPoint["card"]>) {
 export const OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 export const OSM_ATTRIBUTION = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
+/** Widest map that fits a Letter or A4 page with normal margins. */
+const PRINT_WIDTH = 640;
+
 const SKIP_SHORT: Record<SkipReason, string> = { water: "water", outside_area: "outside area", user: "user" };
 
-function pinHtml(point: MapPoint, selected: boolean, small: boolean) {
+/** What a pin says, e.g. "Row 2, column 3: rank 5". */
+export function pinLabel(point: MapPoint): string {
+  const place = point.row !== undefined && point.col !== undefined ? `Row ${point.row + 1}, column ${point.col + 1}: ` : "";
+  if (point.status === "skipped") return `${place}${SKIP_REASON_LABEL[point.skipReason ?? "user"]}`;
+  if (point.versus) return place + VERSUS_TITLE[point.versus].toLowerCase();
+  if (point.status === "failed") return `${place}search failed`;
+  return place + (point.rank ? `rank ${point.rank}` : "not in the top 20");
+}
+
+function pinHtml(point: MapPoint, small: boolean, size: number) {
+  const dims = small ? ` style="width:${size}px;height:${size}px${size >= 26 ? ";font-size:12px" : ""}"` : "";
   if (point.status === "skipped") {
     const reason = point.skipReason ?? "user";
     const text = SKIP_REASON_LABEL[reason];
     // Skipped points are never hidden: a grey pin, plus a small label unless the grid is dense.
     const label = small ? "" : `<span class="pin-skip-label">skipped:<br>${SKIP_SHORT[reason]}</span>`;
-    return `<div class="rank-pin${small ? " small" : ""}" data-tier="skipped" data-selected="${selected}" title="${text} (not scanned, not charged)">&ndash;${label}</div>`;
+    return `<div class="rank-pin${small ? " small" : ""}" data-tier="skipped"${dims} title="${text} (not scanned, not charged)">&ndash;${label}</div>`;
   }
   if (point.versus) {
     const label = VERSUS_TITLE[point.versus];
-    return `<div class="rank-pin${small ? " small" : ""}" data-tier="${VERSUS_TIER[point.versus]}" data-versus="${point.versus}" data-selected="${selected}" role="img" aria-label="${label}" title="${label}">${VERSUS_SYMBOL[point.versus]}</div>`;
+    return `<div class="rank-pin${small ? " small" : ""}" data-tier="${VERSUS_TIER[point.versus]}" data-versus="${point.versus}"${dims} title="${label}">${VERSUS_SYMBOL[point.versus]}</div>`;
   }
   const failed = point.status === "failed";
   const tier = failed ? "failed" : rankTier(point.rank);
   const label = failed ? "!" : rankLabel(point.rank);
   const title = failed ? "Search failed" : point.rank ? `Rank ${point.rank}` : "Not in the top 20";
-  return `<div class="rank-pin${small ? " small" : ""}" data-tier="${tier}" data-selected="${selected}" title="${title}">${label}</div>`;
+  return `<div class="rank-pin${small ? " small" : ""}" data-tier="${tier}"${dims} title="${title}">${label}</div>`;
 }
 
 export function RankMap({
@@ -78,12 +96,17 @@ export function RankMap({
   const layer = useRef<L.LayerGroup | null>(null);
   const fitted = useRef<string>("");
   const refit = useRef<() => void>(() => {});
+  const pinEls = useRef(new Map<string, HTMLElement>());
+  const [width, setWidth] = useState(0);
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
 
   useEffect(() => {
     if (!el.current) return;
-    const instance = L.map(el.current, { scrollWheelZoom: false, zoomControl: true, attributionControl: true });
+    const container = el.current;
+    // Whole zoom steps can leave the grid at half the width of a phone map: allow in-between steps there.
+    const narrow = container.clientWidth < 520;
+    const instance = L.map(container, { scrollWheelZoom: false, zoomControl: true, attributionControl: true, zoomSnap: narrow ? 0.25 : 1 });
     L.tileLayer(OSM_TILES, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(instance);
     layer.current = L.layerGroup().addTo(instance);
     map.current = instance;
@@ -93,10 +116,32 @@ export function RankMap({
     const observer = new ResizeObserver(() => {
       instance.invalidateSize();
       fitted.current = "";
+      setWidth(container.clientWidth);
       refit.current();
     });
-    observer.observe(el.current);
+    observer.observe(container);
+    // A printed page is narrower than a desktop window and wider than a phone. Shrink a wide map to
+    // the page and refit it; enlarge a narrow one as it is, so no new map tiles are needed.
+    const layout = (w: string, h: string, zoom: string) => {
+      container.style.width = w;
+      container.style.height = h;
+      container.style.zoom = zoom;
+      instance.invalidateSize({ animate: false });
+      fitted.current = "";
+      flushSync(() => setWidth(container.clientWidth));
+      refit.current();
+    };
+    const beforePrint = () => {
+      const { clientWidth: w, clientHeight: h } = container;
+      if (w > PRINT_WIDTH) layout(`${PRINT_WIDTH}px`, `${Math.min(h, PRINT_WIDTH)}px`, "");
+      else if (w > 0) container.style.zoom = String(Math.min(2, PRINT_WIDTH / w));
+    };
+    const afterPrint = () => layout("", "", "");
+    window.addEventListener("beforeprint", beforePrint);
+    window.addEventListener("afterprint", afterPrint);
     return () => {
+      window.removeEventListener("beforeprint", beforePrint);
+      window.removeEventListener("afterprint", afterPrint);
       observer.disconnect();
       instance.remove();
       map.current = null;
@@ -106,14 +151,19 @@ export function RankMap({
   useEffect(() => {
     const instance = map.current;
     const group = layer.current;
-    if (!instance || !group) return;
+    if (!instance || !group || !el.current) return;
+    const focusId = focusedPin(el.current);
+    const controls: PinControl[] = [];
+    pinEls.current.clear();
     group.clearLayers();
     // On a narrow map (phones) pins sit too close for text labels: use compact pins, label stays in the tooltip.
-    const compact = !!small || (el.current?.clientWidth ?? 1000) < 520;
-    const size = compact ? 22 : 30;
+    const mapWidth = el.current.clientWidth || 1000;
+    const compact = !!small || mapWidth < 520;
+    const size = compact ? pinSize(mapWidth, points.length) : PIN_MAX;
     for (const point of points) {
       const marker = L.marker([point.lat, point.lng], {
-        icon: L.divIcon({ className: "", html: pinHtml(point, point.id === selectedId, compact), iconSize: [size, size], iconAnchor: [size / 2, size / 2] }),
+        icon: L.divIcon({ className: "", html: pinHtml(point, compact, size), iconSize: [size, size], iconAnchor: [size / 2, size / 2] }),
+        // Leaflet would make every pin a tab stop; wirePins() makes the grid one stop with arrow keys.
         keyboard: false,
       });
       if (point.card) {
@@ -128,7 +178,15 @@ export function RankMap({
       }
       marker.on("click", () => onSelectRef.current?.(point.id));
       marker.addTo(group);
+      const pin = marker.getElement();
+      if (pin) {
+        pinEls.current.set(point.id, pin);
+        if (onSelectRef.current || point.card) {
+          controls.push({ id: point.id, lat: point.lat, lng: point.lng, el: pin, label: pinLabel(point), activate: () => { marker.openPopup(); onSelectRef.current?.(point.id); } });
+        }
+      }
     }
+    wirePins(controls, focusId, focusId);
     if (business) {
       L.marker([business.lat, business.lng], {
         icon: L.divIcon({ className: "", html: '<div class="business-marker"></div>', iconSize: [14, 14], iconAnchor: [7, 7] }),
@@ -147,9 +205,17 @@ export function RankMap({
     };
     refit.current = fit;
     fit();
-  }, [points, business, selectedId, small]);
+  }, [points, business, small, width]);
 
-  return <div ref={el} className={cn("h-[520px] w-full overflow-hidden rounded-xl border border-border", className)} />;
+  // Selection only restyles pins. Redrawing them here could swallow a tap that was already under way.
+  useEffect(() => {
+    for (const [id, pin] of pinEls.current) {
+      pin.firstElementChild?.setAttribute("data-selected", String(id === selectedId));
+      if (pin.getAttribute("role") === "button") pin.setAttribute("aria-pressed", String(id === selectedId));
+    }
+  }, [points, business, small, width, selectedId]);
+
+  return <div ref={el} role="group" aria-label="Rank map, north at the top" className={cn("rank-map h-[360px] sm:h-[520px] w-full overflow-hidden rounded-xl border border-border", className)} />;
 }
 
 /** Legend for the client-vs-competitor view: colour plus symbol plus words. */

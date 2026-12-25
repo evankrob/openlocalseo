@@ -6,6 +6,7 @@ import { useEffect, useRef } from "react";
 import { buildGrid, validateGridInput } from "@/shared/grid";
 import { circleShape } from "@/shared/skip/geo";
 import { SKIP_REASON_LABEL, type Exclusion, type PlannedPoint } from "@/shared/skip/plan";
+import { focusedPin, wirePins, type PinControl } from "../lib/pins";
 import { OSM_ATTRIBUTION, OSM_TILES } from "./RankMap";
 
 function planPinHtml(p: PlannedPoint): string {
@@ -69,7 +70,8 @@ export function GridPreview({
   useEffect(() => {
     const instance = map.current;
     const group = layer.current;
-    if (!instance || !group) return;
+    if (!instance || !group || !el.current) return;
+    const focusId = focusedPin(el.current);
     group.clearLayers();
     centerMarker.current = L.marker([center.lat, center.lng], {
       draggable: true,
@@ -87,14 +89,18 @@ export function GridPreview({
     // The server's plan is only drawn while it still matches the grid on screen.
     const planned = plan && plan.length === points.length ? plan : null;
     if (planned) {
+      const controls: PinControl[] = [];
       for (const p of planned) {
-        L.marker([p.lat, p.lng], {
+        const marker = L.marker([p.lat, p.lng], {
           icon: L.divIcon({ className: "", html: planPinHtml(p), iconSize: [22, 22], iconAnchor: [11, 11] }),
           keyboard: false,
         })
           .on("click", () => toggleRef.current?.(p))
           .addTo(group);
+        const pin = marker.getElement();
+        if (pin) controls.push({ id: `${p.row},${p.col}`, lat: p.lat, lng: p.lng, el: pin, label: `Row ${p.row + 1}, column ${p.col + 1}: ${p.skip ? SKIP_REASON_LABEL[p.skip] : "will be scanned"}`, activate: () => toggleRef.current?.(p) });
       }
+      wirePins(controls, focusId, focusId);
     } else {
       for (const p of points) {
         L.circleMarker([p.lat, p.lng], { radius: 4, weight: 1, color: "#104281", fillColor: "#5598e7", fillOpacity: 0.9, bubblingMouseEvents: false }).addTo(group);

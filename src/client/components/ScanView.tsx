@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { rankLabel } from "@/shared/rank";
 import { cn } from "../lib/cn";
 import { fmtNum, fmtPct } from "../lib/format";
@@ -8,7 +8,7 @@ import { SKIP_REASON_LABEL } from "@/shared/skip/plan";
 import { SHORE_TOLERANCE_M } from "@/shared/skip/water";
 import { CompetitorOverlay } from "./CompetitorOverlay";
 import { RankLegend, RankMap } from "./RankMap";
-import { Badge, Card, CardHeader, EmptyState, Spinner, Stat, Table, Td, Th } from "./ui";
+import { Badge, Card, CardHeader, EmptyState, LoadError, Spinner, Stat, Table, Td, Th } from "./ui";
 
 /** "x of y points scanned": skipped points are left out of every metric, so say how many counted. */
 export function ScannedNote({ scanned, gridPoints, skipped }: { scanned: number; gridPoints: number; skipped: number }) {
@@ -42,7 +42,7 @@ export function PointPanel({ loader, pointId, queryKey }: { loader?: (pointId: s
   if (!loader) return null;
   if (!pointId) return <EmptyState title="Select a pin">See who ranks where a customer would be standing.</EmptyState>;
   if (q.isLoading) return <div className="p-6"><Spinner /></div>;
-  if (!q.data) return <EmptyState title="Could not load this point" />;
+  if (!q.data) return <div className="p-4"><LoadError what="this point" error={q.error} onRetry={() => q.refetch()} /></div>;
   const { point, results, competitorsExpired } = q.data;
   if (point.status === "skipped") {
     const reason = point.skipReason ?? "user";
@@ -72,7 +72,7 @@ export function PointPanel({ loader, pointId, queryKey }: { loader?: (pointId: s
       {results.length === 0 ? (
         competitorsExpired ? <EmptyState title="Competitor detail expired">The list of businesses at this point is no longer stored. Your rank above is kept.</EmptyState> : <EmptyState title="No results at this point" />
       ) : (
-        <ol className="max-h-[420px] divide-y divide-border/60 overflow-auto">
+        <ol className="max-h-[300px] divide-y divide-border/60 overflow-auto lg:max-h-[420px]">
           {results.map((r) => (
             <li key={`${r.rank}-${r.name}`} className={cn("flex items-start gap-3 px-4 py-2 text-sm", r.isTarget && "bg-primary/10")}>
               <span className="w-6 shrink-0 text-right font-semibold tabular-nums">{r.rank}</span>
@@ -99,10 +99,10 @@ export function CompetitorsTable({ competitors, targetName }: { competitors: Com
           <Th>#</Th>
           <Th>Business</Th>
           <Th className="text-right">ATRP</Th>
-          <Th className="text-right">ARP</Th>
+          <Th className="hidden text-right sm:table-cell">ARP</Th>
           <Th className="text-right">SoLV</Th>
-          <Th className="text-right">Points</Th>
-          <Th className="text-right">Rating</Th>
+          <Th className="hidden text-right sm:table-cell">Points</Th>
+          <Th className="hidden text-right sm:table-cell">Rating</Th>
         </tr>
       </thead>
       <tbody>
@@ -110,14 +110,16 @@ export function CompetitorsTable({ competitors, targetName }: { competitors: Com
           <tr key={c.key} className={cn(c.name === targetName && "bg-primary/10 font-medium")}>
             <Td className="tabular-nums text-muted-foreground">{i + 1}</Td>
             <Td>
-              <div>{c.name}{c.name === targetName && <Badge tone="info" className="ml-2">You</Badge>}</div>
+              <div>{c.name}{c.name === targetName && <Badge tone="info" className="ml-2 text-foreground">You</Badge>}</div>
               {c.category && <div className="text-xs text-muted-foreground">{c.category}</div>}
+              {/* Phones drop the last columns, so say it here instead of making people scroll sideways. */}
+              <div className="text-xs text-muted-foreground sm:hidden">{c.rating ? `${c.rating.toFixed(1)}\u2605 (${c.ratingCount ?? 0}) \u00b7 ` : ""}found at {c.foundPoints}/{c.totalPoints}</div>
             </Td>
             <Td className="text-right tabular-nums">{fmtNum(c.atrp)}</Td>
-            <Td className="text-right tabular-nums">{fmtNum(c.arp)}</Td>
+            <Td className="hidden text-right tabular-nums sm:table-cell">{fmtNum(c.arp)}</Td>
             <Td className="text-right tabular-nums">{fmtPct(c.solv)}</Td>
-            <Td className="text-right tabular-nums">{c.foundPoints}/{c.totalPoints}</Td>
-            <Td className="text-right tabular-nums">{c.rating ? `${c.rating.toFixed(1)} (${c.ratingCount ?? 0})` : "-"}</Td>
+            <Td className="hidden text-right tabular-nums sm:table-cell">{c.foundPoints}/{c.totalPoints}</Td>
+            <Td className="hidden text-right tabular-nums sm:table-cell">{c.rating ? `${c.rating.toFixed(1)} (${c.ratingCount ?? 0})` : "-"}</Td>
           </tr>
         ))}
       </tbody>
@@ -141,11 +143,26 @@ export function ScanView({
   queryKey: unknown[];
 }) {
   const [selected, setSelected] = useState<string | null>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  // On a phone the detail sits below the map, often off screen, so a tapped pin seemed to do nothing.
+  // Bring it into view when it changes size (loading, then loaded); "nearest" keeps the map in sight.
+  useEffect(() => {
+    const el = panel.current;
+    if (!selected || !el || !window.matchMedia("(max-width: 1023px)").matches) return;
+    const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const show = () => el.scrollIntoView({ block: "nearest", behavior: smooth ? "smooth" : "auto" });
+    show();
+    const observer = new ResizeObserver(show);
+    observer.observe(el);
+    // Only while the detail loads: later layout changes must not pull the page around.
+    const stop = window.setTimeout(() => observer.disconnect(), 3000);
+    return () => { observer.disconnect(); window.clearTimeout(stop); };
+  }, [selected]);
   const sourceLabel = data.searchType === "maps" ? "Google Maps" : "Google Local Finder";
   return (
     <div className="space-y-4">
       <MetricCards metrics={data.metrics} gridPoints={data.gridSize * data.gridSize} skipped={data.skippedPoints} />
-      <div className={cn("grid gap-4", loadPoint ? "lg:grid-cols-[1fr_340px]" : "")}>
+      <div className={cn("grid grid-cols-1 gap-4", loadPoint ? "lg:grid-cols-[1fr_340px]" : "")}>
         <Card className="p-3 print-break">
           <RankMap points={data.points} business={data.business} selectedId={selected} onSelect={setSelected} />
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 px-1">
@@ -156,7 +173,7 @@ export function ScanView({
           </div>
         </Card>
         {loadPoint && (
-          <Card className="no-print self-start">
+          <Card ref={panel} aria-live="polite" className="no-print scroll-my-3 self-start">
             <PointPanel loader={loadPoint} pointId={selected} queryKey={[...queryKey, "point"]} />
           </Card>
         )}

@@ -41,7 +41,7 @@ export function CompetitorOverlay({ scanId, data, canEdit = true }: { scanId: st
     const index = new Map(overlay.pointIds.map((id, i) => [id, i]));
     return data.points.map((p) => {
       const i = index.get(p.id);
-      if (i === undefined) return { id: p.id, lat: p.lat, lng: p.lng, rank: null, status: p.status, skipReason: p.skipReason };
+      if (i === undefined) return { id: p.id, row: p.row, col: p.col, lat: p.lat, lng: p.lng, rank: null, status: p.status, skipReason: p.skipReason };
       const yours = overlay.clientRanks[i] ?? null;
       const theirs = current.ranks[i] ?? null;
       const top = overlay.pointTop[i] ?? [];
@@ -51,8 +51,8 @@ export function CompetitorOverlay({ scanId, data, canEdit = true }: { scanId: st
         list: top.map((t) => ({ rank: t.rank, name: t.name, you: t.isTarget })),
       };
       return mode === "versus"
-        ? { id: p.id, lat: p.lat, lng: p.lng, rank: theirs, status: p.status, versus: classifyHeadToHead(yours, theirs), card }
-        : { id: p.id, lat: p.lat, lng: p.lng, rank: theirs, status: p.status, card };
+        ? { id: p.id, row: p.row, col: p.col, lat: p.lat, lng: p.lng, rank: theirs, status: p.status, versus: classifyHeadToHead(yours, theirs), card }
+        : { id: p.id, row: p.row, col: p.col, lat: p.lat, lng: p.lng, rank: theirs, status: p.status, card };
     });
   }, [overlay, current, data.points, mode]);
 
@@ -95,7 +95,7 @@ export function CompetitorOverlay({ scanId, data, canEdit = true }: { scanId: st
   return (
     <Card className="print-break">
       {header}
-      <div className="grid gap-4 p-4 lg:grid-cols-[340px_1fr]">
+      <div className="grid grid-cols-1 gap-4 p-4 lg:grid-cols-[340px_1fr]">
         <div className="space-y-3">
           <div role="radiogroup" aria-label="Competitor" className="max-h-80 space-y-1.5 overflow-auto pr-1">
             {overlay.competitors.map((c) => (
@@ -149,7 +149,7 @@ export function CompetitorOverlay({ scanId, data, canEdit = true }: { scanId: st
             </div>
             <div role="group" aria-label="Map view" className="inline-flex overflow-hidden rounded-lg border border-input text-sm">
               {([["rank", "Competitor rank"], ["versus", "You vs competitor"]] as const).map(([key, label]) => (
-                <button key={key} type="button" aria-pressed={mode === key} onClick={() => setMode(key)} className={cn("h-9 px-3", mode === key ? "bg-primary text-primary-foreground" : "bg-card hover:bg-accent")}>
+                <button key={key} type="button" aria-pressed={mode === key} onClick={() => setMode(key)} className={cn("h-11 px-3 md:h-9", mode === key ? "bg-primary text-primary-foreground" : "bg-card hover:bg-accent")}>
                   {label}
                 </button>
               ))}
@@ -164,7 +164,7 @@ export function CompetitorOverlay({ scanId, data, canEdit = true }: { scanId: st
             <Metric label="You vs them" value={`${h2h.wins}W ${h2h.losses}L${h2h.ties ? ` ${h2h.ties}T` : ""}`} hint={`${h2h.neither} points: neither in top 20`} />
           </dl>
 
-          <RankMap points={points} business={data.business} className="h-[420px] sm:h-[480px]" />
+          <RankMap points={points} business={data.business} className="h-[360px] sm:h-[480px]" />
           <div className="flex flex-wrap items-center justify-between gap-2">
             {mode === "rank" ? <RankLegend /> : <VersusLegend />}
             <span className="text-xs text-muted-foreground">Hover or tap a point to see who ranks there.</span>
@@ -212,11 +212,11 @@ function CompetitorRow({ c, active, onSelect, canEdit, busy, onChoose }: { c: Ov
       {canEdit && (
         <div className="mt-1 flex gap-1">
           {c.source === "pinned" ? (
-            <Button variant="ghost" size="sm" className="h-7 px-2" disabled={busy} onClick={() => onChoose("default")}>Unpin</Button>
+            <Button variant="ghost" size="sm" className="px-2 md:h-7" disabled={busy} onClick={() => onChoose("default")}>Unpin</Button>
           ) : (
-            <Button variant="ghost" size="sm" className="h-7 px-2" disabled={busy} onClick={() => onChoose("pinned")}>Pin</Button>
+            <Button variant="ghost" size="sm" className="px-2 md:h-7" disabled={busy} onClick={() => onChoose("pinned")}>Pin</Button>
           )}
-          <Button variant="ghost" size="sm" className="h-7 px-2" disabled={busy} onClick={() => onChoose("hidden")}>Hide</Button>
+          <Button variant="ghost" size="sm" className="px-2 md:h-7" disabled={busy} onClick={() => onChoose("hidden")}>Hide</Button>
         </div>
       )}
     </div>
@@ -232,7 +232,7 @@ function HiddenList({ overlay, onRestore, busy }: { overlay: ScanOverlay; onRest
         {overlay.settings.hidden.map((h) => (
           <li key={h.identity} className="flex items-center justify-between gap-2">
             <span className="truncate">{h.name}</span>
-            <Button variant="ghost" size="sm" className="h-7 shrink-0 px-2" disabled={busy} onClick={() => onRestore(h)}>Restore</Button>
+            <Button variant="ghost" size="sm" className="shrink-0 px-2 md:h-7" disabled={busy} onClick={() => onRestore(h)}>Restore</Button>
           </li>
         ))}
       </ul>

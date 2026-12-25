@@ -161,7 +161,7 @@ body,
   pointer-events: none;
 }
 .rank-pin[data-selected="true"] { outline: 3px solid var(--foreground); outline-offset: 1px; }
-[role="button"]:focus-visible { outline: none; }
+.leaflet-marker-icon[role="button"]:focus-visible { outline: none; }
 [role="button"]:focus-visible > .rank-pin, [role="button"]:focus-visible > .plan-pin { outline: 3px solid var(--ring); outline-offset: 2px; }
 .rank-pin.small { width: 22px; height: 22px; font-size: 10px; }
 /* Grid-planning pins (new grid builder, tracker "Grid points" tab). */

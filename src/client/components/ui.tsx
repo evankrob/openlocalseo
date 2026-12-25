@@ -47,7 +47,8 @@ export function CardHeader({ title, description, actions }: { title: ReactNode; 
 }
 
 // 16px text on phones: iOS zooms the page when a smaller field gets focus.
-const field = "h-11 w-full rounded-lg border border-input bg-card px-3 text-base outline-none md:h-9 md:text-sm focus-visible:ring-2 focus-visible:ring-ring/50";
+// The focus ring is an outline: Safari draws no box-shadow (Tailwind's ring) on a select.
+const field = "h-11 w-full rounded-lg border border-input bg-card px-3 text-base md:h-9 md:text-sm focus-visible:outline-2 focus-visible:outline-ring";
 
 /** Ties a Field's caption and hint to the control inside it. A control with its own id or aria-label opts out. */
 const FieldContext = createContext<{ controlId: string; hintId?: string } | null>(null);

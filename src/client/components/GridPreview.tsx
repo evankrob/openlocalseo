@@ -75,6 +75,7 @@ export function GridPreview({
     group.clearLayers();
     centerMarker.current = L.marker([center.lat, center.lng], {
       draggable: true,
+      keyboard: false, // no key moves it, so it is not a Tab stop
       title: "Drag to move the grid center",
       icon: L.divIcon({ className: "", html: '<div class="business-marker" style="width:20px;height:20px"></div>', iconSize: [20, 20], iconAnchor: [10, 10] }),
     })

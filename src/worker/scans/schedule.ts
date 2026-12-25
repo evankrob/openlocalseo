@@ -1,9 +1,10 @@
 // Monthly scheduled scans. A daily Cron tick calls runDueSchedules; each
 // tracker with schedule_frequency=monthly carries its own next_run_at.
-import { and, eq, isNull, lte } from "drizzle-orm";
+import { and, eq, isNull, lte, notInArray } from "drizzle-orm";
 import { AppError } from "@/shared/errors";
 import { asTrackerId, asWorkspaceId } from "@/shared/ids";
 import { scans, trackers } from "../db/schema";
+import { demoBusinessIds } from "../demo/guard";
 import { newId } from "../lib";
 import { reapStaleScans, type ProcessDeps } from "./process";
 import { createScan } from "./service";
@@ -30,6 +31,7 @@ export async function runDueSchedules(deps: ProcessDeps): Promise<ScheduleRunSum
       and(
         eq(trackers.scheduleFrequency, "monthly"),
         isNull(trackers.archivedAt),
+        notInArray(trackers.businessId, demoBusinessIds(deps.db)),
         lte(trackers.nextRunAt, now.toISOString()),
       ),
     );

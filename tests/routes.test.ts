@@ -78,6 +78,8 @@ const ADMIN_ROUTES = [
   "GET /api/api-keys",
   "POST /api/api-keys",
   "DELETE /api/api-keys/:id",
+  "POST /api/demo",
+  "DELETE /api/demo",
 ];
 
 describe("route guards", () => {

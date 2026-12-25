@@ -146,7 +146,8 @@ export async function getPublicReport(db: Db, token: string, options: { scanId?:
     branding: { ...branding, brandName: branding.brandName ?? workspace?.name ?? null },
     label: share.label,
     showCompetitors: share.showCompetitors,
-    business: { name: row.business.name, address: row.business.address },
+    // isDemo makes the report say its numbers are made up.
+    business: { name: row.business.name, address: row.business.address, isDemo: row.business.isDemo },
     keyword: row.tracker.keyword,
     searchType: row.tracker.searchType,
     history: history.reverse(),

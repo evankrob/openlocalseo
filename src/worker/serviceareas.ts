@@ -8,6 +8,7 @@ import { polygonsOf } from "@/shared/skip/geo";
 import { serviceAreaStatus, type ServiceAreaStatus } from "@/shared/skip/plan";
 import { getBusiness } from "./catalog";
 import type { Db } from "./db";
+import { assertNotDemo } from "./demo/guard";
 import { businessServiceAreas, toServiceAreaEntry } from "./db/schema";
 import { newId } from "./lib";
 
@@ -58,7 +59,7 @@ export async function getServiceAreas(db: Db, workspaceId: WorkspaceId, business
 
 /** Replaces the whole list (the UI edits it as one document). */
 export async function replaceServiceAreas(db: Db, workspaceId: WorkspaceId, businessId: BusinessId, input: ServiceAreaInput): Promise<ServiceAreaOverview> {
-  await getBusiness(db, workspaceId, businessId);
+  assertNotDemo(await getBusiness(db, workspaceId, businessId));
   const seen = new Set<string>();
   for (const a of input.areas) {
     const key = `${a.kind}:${a.name.toLowerCase()}`;

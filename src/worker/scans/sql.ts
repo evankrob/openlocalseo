@@ -14,18 +14,24 @@ export type PointInsert = {
   lng: number;
   /** Set for points the scan will not search: they are stored as "skipped" and never sent to the provider. */
   skipReason?: "water" | "outside_area" | "user" | null;
+  /** Defaults to "pending" (or "skipped" with a skipReason); demo data inserts finished points. */
+  status?: "completed" | null;
+  rank?: number | null;
 };
 
 export async function insertPoints(db: Db, scanId: string, points: PointInsert[]) {
   if (points.length === 0) return;
-  await execRaw(db, sql`
-    INSERT INTO scan_points (id, scan_id, "row", "col", lat, lng, status, skip_reason)
+  await execRaw(db, insertPointsSql(scanId, points));
+}
+
+export const insertPointsSql = (scanId: string, points: PointInsert[]) => sql`
+    INSERT INTO scan_points (id, scan_id, "row", "col", lat, lng, status, skip_reason, rank)
     SELECT json_extract(j.value, '$.id'), ${scanId}, json_extract(j.value, '$.row'),
            json_extract(j.value, '$.col'), json_extract(j.value, '$.lat'), json_extract(j.value, '$.lng'),
-           CASE WHEN json_extract(j.value, '$.skipReason') IS NULL THEN 'pending' ELSE 'skipped' END,
-           json_extract(j.value, '$.skipReason')
-    FROM json_each(${JSON.stringify(points.map((p) => ({ ...p, skipReason: p.skipReason ?? null })))}) AS j`);
-}
+           CASE WHEN json_extract(j.value, '$.skipReason') IS NULL
+                THEN COALESCE(json_extract(j.value, '$.status'), 'pending') ELSE 'skipped' END,
+           json_extract(j.value, '$.skipReason'), json_extract(j.value, '$.rank')
+    FROM json_each(${JSON.stringify(points.map((p) => ({ status: null, rank: null, ...p, skipReason: p.skipReason ?? null })))}) AS j`;
 
 export type PointUpdate = {
   id: string;
@@ -67,7 +73,10 @@ export type ResultInsert = {
 
 export async function insertResults(db: Db, scanId: string, rows: ResultInsert[]) {
   if (rows.length === 0) return;
-  await execRaw(db, sql`
+  await execRaw(db, insertResultsSql(scanId, rows));
+}
+
+export const insertResultsSql = (scanId: string, rows: ResultInsert[]) => sql`
     INSERT INTO scan_results (id, scan_id, point_id, rank, business_key, name, place_id, cid, domain,
                               rating, rating_count, category, address, phone, is_target)
     SELECT json_extract(j.value, '$.id'), ${scanId}, json_extract(j.value, '$.pointId'),
@@ -78,5 +87,4 @@ export async function insertResults(db: Db, scanId: string, rows: ResultInsert[]
            json_extract(j.value, '$.category'), json_extract(j.value, '$.address'),
            json_extract(j.value, '$.phone'),
            json_extract(j.value, '$.isTarget')
-    FROM json_each(${JSON.stringify(rows)}) AS j`);
-}
+    FROM json_each(${JSON.stringify(rows)}) AS j`;

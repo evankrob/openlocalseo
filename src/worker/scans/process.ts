@@ -307,13 +307,19 @@ async function handleLive(deps: ProcessDeps, scanId: string, pointIds: string[])
 
 // ---- shared -----------------------------------------------------------------
 
-function interpretResults(point: PointRow, items: MapResult[], business: BusinessRow) {
+/** Turns one point's search results into rows, and finds the tracked business's rank in them. */
+export function interpretResults(
+  point: Pick<PointRow, "id">,
+  items: MapResult[],
+  business: Pick<BusinessRow, "placeId" | "cid" | "domain" | "name">,
+  nextId: () => string = newId,
+) {
   const rows: ResultInsert[] = [];
   let rank: number | null = null;
   for (const item of items) {
     const isTarget = isTargetBusiness(item, business);
     if (isTarget && (rank === null || item.rank < rank)) rank = item.rank;
-    const id = newId();
+    const id = nextId();
     rows.push({
       id,
       pointId: point.id,

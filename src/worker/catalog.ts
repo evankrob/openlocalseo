@@ -9,6 +9,7 @@ import type { BusinessInput, TrackerInput, TrackerPatch } from "@/shared/schemas
 import { EMPTY_OVERRIDES, NO_EXCLUSION, type BusinessType } from "@/shared/skip/plan";
 import type { Db } from "./db";
 import { businesses, trackers } from "./db/schema";
+import { assertNotDemo, assertTrackerNotDemo } from "./demo/guard";
 import { newId } from "./lib";
 import { nextMonthlyRun } from "./scans/schedule";
 
@@ -96,13 +97,13 @@ export async function createBusiness(db: Db, workspaceId: WorkspaceId, input: Bu
 }
 
 export async function setBusinessType(db: Db, workspaceId: WorkspaceId, id: BusinessId, businessType: BusinessType) {
-  await getBusiness(db, workspaceId, id);
+  assertNotDemo(await getBusiness(db, workspaceId, id));
   await db.update(businesses).set({ businessType }).where(and(eq(businesses.id, id), eq(businesses.workspaceId, workspaceId)));
   return getBusiness(db, workspaceId, id);
 }
 
 export async function archiveBusiness(db: Db, workspaceId: WorkspaceId, id: BusinessId) {
-  await getBusiness(db, workspaceId, id);
+  assertNotDemo(await getBusiness(db, workspaceId, id));
   const now = new Date().toISOString();
   await db.update(trackers).set({ archivedAt: now, scheduleFrequency: "none", nextRunAt: null }).where(and(eq(trackers.businessId, id), eq(trackers.workspaceId, workspaceId)));
   await db.update(businesses).set({ archivedAt: now, gbpTracking: false, gbpNextRunAt: null }).where(and(eq(businesses.id, id), eq(businesses.workspaceId, workspaceId)));
@@ -119,6 +120,7 @@ export async function getTracker(db: Db, workspaceId: WorkspaceId, id: TrackerId
 
 export async function createTracker(db: Db, workspaceId: WorkspaceId, input: TrackerInput, now = new Date()) {
   const business = await getBusiness(db, workspaceId, asBusinessId(input.businessId));
+  assertNotDemo(business);
   const id = asTrackerId(newId());
   await db.insert(trackers).values({
     id,
@@ -153,6 +155,7 @@ export async function createTracker(db: Db, workspaceId: WorkspaceId, input: Tra
  */
 export async function updateTracker(db: Db, workspaceId: WorkspaceId, id: TrackerId, patch: TrackerPatch, now = new Date()) {
   const current = await getTracker(db, workspaceId, id);
+  await assertTrackerNotDemo(db, current);
   const set: Partial<typeof trackers.$inferInsert> = {};
   if (patch.keyword !== undefined) set.keyword = patch.keyword;
   if (patch.centerLat !== undefined) set.centerLat = patch.centerLat;
@@ -196,7 +199,7 @@ export async function updateTracker(db: Db, workspaceId: WorkspaceId, id: Tracke
 }
 
 export async function archiveTracker(db: Db, workspaceId: WorkspaceId, id: TrackerId) {
-  await getTracker(db, workspaceId, id);
+  await assertTrackerNotDemo(db, await getTracker(db, workspaceId, id));
   await db
     .update(trackers)
     .set({ archivedAt: new Date().toISOString(), scheduleFrequency: "none", nextRunAt: null })

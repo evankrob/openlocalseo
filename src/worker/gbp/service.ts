@@ -11,6 +11,7 @@ import {
 } from "@/shared/pricing";
 import { withCreditHold } from "../billing/spend";
 import { getBusiness } from "../catalog";
+import { assertNotDemo } from "../demo/guard";
 import type { AppConfig } from "../config";
 import { businesses, gbpSnapshots } from "../db/schema";
 import { newId, nowIso } from "../lib";
@@ -56,6 +57,7 @@ export async function createGbpSnapshot(
 ): Promise<{ snapshotId: string; quote: GbpQuote }> {
   const { db, queue, config } = deps;
   const business = await getBusiness(db, workspaceId, businessId);
+  assertNotDemo(business);
   if (!business.placeId) {
     throw new AppError("VALIDATION_ERROR", "Profile tracking needs the business's Google place ID.");
   }
@@ -109,6 +111,7 @@ export async function createGbpSnapshot(
 /** Turns monthly tracking on or off. Enabling schedules the next run for the 1st; it does not spend anything now. */
 export async function setGbpTracking(db: ProcessDeps["db"], workspaceId: WorkspaceId, businessId: BusinessId, enabled: boolean, now = new Date()) {
   const business = await getBusiness(db, workspaceId, businessId);
+  assertNotDemo(business);
   if (enabled && !business.placeId) {
     throw new AppError("VALIDATION_ERROR", "Profile tracking needs the business's Google place ID.");
   }
@@ -134,6 +137,7 @@ export async function runDueGbpSnapshots(deps: ProcessDeps): Promise<GbpSchedule
     .where(
       and(
         eq(businesses.gbpTracking, true),
+        eq(businesses.isDemo, false),
         isNull(businesses.archivedAt),
         lte(businesses.gbpNextRunAt, now.toISOString()),
       ),

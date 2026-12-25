@@ -12,6 +12,7 @@ import type { AppConfig } from "../config";
 import type { Db } from "../db";
 import { businesses, scans, trackers } from "../db/schema";
 import { withCreditHold } from "../billing/spend";
+import { assertNotDemo } from "../demo/guard";
 import { newId, nowIso } from "../lib";
 import type { ScanQueue } from "./jobs";
 import { planTrackerGrid, rulesOf } from "./skip";
@@ -95,10 +96,11 @@ export async function createScan(
   if (!tracker) throw new AppError("NOT_FOUND", "Tracker not found");
 
   const [business] = await db
-    .select({ id: businesses.id, businessType: businesses.businessType })
+    .select({ id: businesses.id, businessType: businesses.businessType, isDemo: businesses.isDemo })
     .from(businesses)
     .where(and(eq(businesses.id, tracker.businessId), eq(businesses.workspaceId, workspaceId)));
   if (!business) throw new AppError("NOT_FOUND", "Business not found");
+  assertNotDemo(business);
 
   // Skipped points are decided here, once, and stored on the scan: history never changes
   // when a rule or an override changes later, and they are never sent to the provider.

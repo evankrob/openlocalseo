@@ -42,6 +42,9 @@ const guard =
     }
   };
 
+/** Assistants repeat what they read, so a demo business carries the warning in its name. */
+const labelled = (name: string, isDemo: boolean) => (isDemo ? `${name} (demo, made-up data)` : name);
+
 export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
   const server = new McpServer({ name: "openlocalseo", version: "0.1.0" });
   const ws = auth.workspaceId;
@@ -60,7 +63,7 @@ export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
       const rows = trackers.map((t) => ({
         trackerId: t.id,
         businessId: t.business.id,
-        business: t.business.name,
+        business: labelled(t.business.name, t.business.isDemo),
         keyword: t.keyword,
         grid: `${t.gridSize}x${t.gridSize}`,
         queue: t.queueMode,
@@ -142,7 +145,7 @@ export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
       const scans = rows.map((s) => ({
         scanId: s.id,
         trackerId: s.trackerId,
-        business: s.businessName,
+        business: labelled(s.businessName, s.isDemo),
         keyword: s.keyword,
         status: s.status,
         createdAt: s.createdAt,
@@ -190,14 +193,15 @@ export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
       }));
       const overlay = detail.scan.status === "completed" && args.competitors > 0 ? await getScanOverlay(deps.db, ws, asScanId(args.scanId)) : null;
       const s = detail.scan;
+      const business = labelled(detail.business.name, detail.business.isDemo);
       const summary =
         s.status === "completed"
-          ? `${detail.business.name} / "${s.keyword}": ATRP ${s.atrp}, ARP ${s.arp ?? "n/a"}, SoLV ${s.solv}% (found at ${s.foundPoints}/${s.totalPoints} points scanned${s.skippedPoints ? `; ${s.skippedPoints} more skipped` : ""}).`
+          ? `${business} / "${s.keyword}": ATRP ${s.atrp}, ARP ${s.arp ?? "n/a"}, SoLV ${s.solv}% (found at ${s.foundPoints}/${s.totalPoints} points scanned${s.skippedPoints ? `; ${s.skippedPoints} more skipped` : ""}).`
           : `Scan is ${s.status}${s.error ? `: ${s.error}` : ""}.`;
       return ok(summary, {
         scanId: s.id,
         status: s.status,
-        business: detail.business.name,
+        business,
         keyword: s.keyword,
         createdAt: s.createdAt,
         metrics: detail.metrics,
@@ -286,10 +290,11 @@ export function buildMcpServer({ auth, deps, baseUrl }: Ctx): McpServer {
     guard(async (args: { businessId: string }) => {
       const overview = await getGbpOverview(deps.db, ws, asBusinessId(args.businessId));
       const l = overview.latest;
+      const name = labelled(overview.business.name, overview.business.isDemo);
       return ok(
         l
-          ? `${overview.business.name}: ${l.rating ?? "n/a"} stars from ${l.reviewCount ?? "n/a"} reviews, ${l.velocity30d ?? "n/a"} new per 30 days, ${l.unansweredLast20 ?? "n/a"} of the newest 20 unanswered (${l.takenAt}).`
-          : `${overview.business.name}: no profile snapshot yet. Turn on tracking or refresh from the web app.`,
+          ? `${name}: ${l.rating ?? "n/a"} stars from ${l.reviewCount ?? "n/a"} reviews, ${l.velocity30d ?? "n/a"} new per 30 days, ${l.unansweredLast20 ?? "n/a"} of the newest 20 unanswered (${l.takenAt}).`
+          : `${name}: no profile snapshot yet. Turn on tracking or refresh from the web app.`,
         { ...overview, url: `${baseUrl}/businesses` },
       );
     }),

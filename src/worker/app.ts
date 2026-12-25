@@ -23,6 +23,7 @@ import { previewGridSkips, previewTrackerSkips } from "./scans/preview";
 import { getGbpOverview, listReviews } from "./gbp/queries";
 import { createGbpSnapshot, quoteGbpSnapshot, setGbpTracking } from "./gbp/service";
 import { loadConfig } from "./config";
+import { loadDemoData, removeDemoData } from "./demo/service";
 import { createDb } from "./db";
 import { createDataForSeo, createScopedDataForSeo } from "./dataforseo";
 import type { Env } from "./env";
@@ -347,6 +348,10 @@ export function apiRoutes(): RouteDef<AppEnv>[] {
         return c.json({ ok: true });
       },
     },
+
+    // demo data: only ever the caller's own workspace, so there is no id to pass
+    { method: "post", path: "/api/demo", access: "admin", handler: async (c) => c.json(await loadDemoData(db(c), ws(c))) },
+    { method: "delete", path: "/api/demo", access: "admin", handler: async (c) => c.json(await removeDemoData(db(c), ws(c))) },
 
     // trackers
     { method: "get", path: "/api/trackers", access: "session", handler: async (c) => c.json(await listTrackerSummaries(db(c), ws(c))) },

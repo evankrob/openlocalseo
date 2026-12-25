@@ -73,7 +73,7 @@ export async function listWorkspaceScans(
     ? and(eq(scans.workspaceId, workspaceId), eq(scans.trackerId, options.trackerId))
     : eq(scans.workspaceId, workspaceId);
   return db
-    .select({ ...listColumns, trackerId: scans.trackerId, keyword: scans.keyword, businessName: businesses.name })
+    .select({ ...listColumns, trackerId: scans.trackerId, keyword: scans.keyword, businessName: businesses.name, isDemo: businesses.isDemo })
     .from(scans)
     .innerJoin(trackers, eq(trackers.id, scans.trackerId))
     .innerJoin(businesses, eq(businesses.id, trackers.businessId))
@@ -85,7 +85,7 @@ export async function listWorkspaceScans(
 export type TrackerSummary = {
   id: string;
   keyword: string;
-  business: { id: string; name: string; businessType: BusinessType };
+  business: { id: string; name: string; businessType: BusinessType; isDemo: boolean };
   gridSize: number;
   radiusKm: number;
   /** Skip rules for future scans (finished scans keep what they ran with). */
@@ -121,7 +121,7 @@ async function latestScanIds(db: Db, workspaceId: string, onlyCompleted: boolean
 
 export async function listTrackerSummaries(db: Db, workspaceId: string): Promise<TrackerSummary[]> {
   const rows = await db
-    .select({ tracker: trackers, business: { id: businesses.id, name: businesses.name, businessType: businesses.businessType } })
+    .select({ tracker: trackers, business: { id: businesses.id, name: businesses.name, businessType: businesses.businessType, isDemo: businesses.isDemo } })
     .from(trackers)
     .innerJoin(businesses, eq(businesses.id, trackers.businessId))
     .where(and(eq(trackers.workspaceId, workspaceId), sql`${trackers.archivedAt} IS NULL`))
@@ -193,7 +193,7 @@ export type ScanDetail = {
     estimatedCostUsd: number;
     billedCredits: number;
   };
-  business: { id: string; name: string; lat: number; lng: number; address: string | null };
+  business: { id: string; name: string; lat: number; lng: number; address: string | null; isDemo: boolean };
   points: Array<{
     id: string;
     row: number;
@@ -294,7 +294,7 @@ export async function getScanDetail(
       estimatedCostUsd: scan.estimatedCostUsd,
       billedCredits: scan.billedCredits,
     },
-    business: { id: business.id, name: business.name, lat: business.lat, lng: business.lng, address: business.address },
+    business: { id: business.id, name: business.name, lat: business.lat, lng: business.lng, address: business.address, isDemo: business.isDemo },
     points,
     metrics,
     // Retention pruned the per-point competitor rows; the grid and metrics above remain.

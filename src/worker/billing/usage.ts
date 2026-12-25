@@ -1,8 +1,9 @@
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, notInArray, sql } from "drizzle-orm";
 import { first } from "@/shared/assert";
 import { creditsToUsd } from "@/shared/pricing";
 import type { Db } from "../db";
-import { apiCalls, creditLedger, scans } from "../db/schema";
+import { apiCalls, creditLedger, scans, trackers } from "../db/schema";
+import { demoBusinessIds } from "../demo/guard";
 import { getBalance } from "./credits";
 
 /** Cost tracking summary for the Usage page: provider spend, scans, balance. */
@@ -24,7 +25,9 @@ export async function getUsageSummary(db: Db, workspaceId: string, billingMode: 
   const scanCount = first(await db
     .select({ n: sql<number>`count(*)` })
     .from(scans)
-    .where(and(eq(scans.workspaceId, workspaceId), gte(scans.createdAt, monthStart))), "usage scan count");
+    .innerJoin(trackers, eq(trackers.id, scans.trackerId))
+    // Demo scans were never run, so they are not usage.
+    .where(and(eq(scans.workspaceId, workspaceId), gte(scans.createdAt, monthStart), notInArray(trackers.businessId, demoBusinessIds(db)))), "usage scan count");
 
   const recentCalls = await db
     .select({

@@ -87,6 +87,7 @@ export async function getGbpOverview(db: Db, workspaceId: WorkspaceId, businessI
       id: business.id,
       name: business.name,
       placeId: business.placeId,
+      isDemo: business.isDemo,
       gbpTracking: business.gbpTracking,
       gbpNextRunAt: business.gbpNextRunAt,
     },

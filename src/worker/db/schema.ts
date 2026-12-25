@@ -112,6 +112,9 @@ export const businesses = sqliteTable(
     // Opt-in monthly Google Business Profile snapshot (costs money, so off by default).
     gbpTracking: integer("gbp_tracking", { mode: "boolean" }).notNull().default(false),
     gbpNextRunAt: text("gbp_next_run_at"),
+    // Made-up business from "Load demo data" (src/worker/demo). Everything below it (trackers,
+    // scans, report links) is demo data too. Set only when the row is created, never changed.
+    isDemo: integer("is_demo", { mode: "boolean" }).notNull().default(false),
     createdAt: createdAt(),
     archivedAt: text("archived_at"),
   },

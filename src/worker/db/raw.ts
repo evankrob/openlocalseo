@@ -5,12 +5,27 @@
 // (bulk json_each statements) go through `execRaw`. Enforced by
 // tests/raw-sql.test.ts.
 import type { SQL } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import { z, type ZodType } from "zod";
 import type { Db } from "./index";
 
 /** Runs a raw statement whose result is not read. */
 export async function execRaw(db: Db, query: SQL): Promise<void> {
   await db.run(query);
+}
+
+/** A raw write as a batch item: nothing runs until it is passed to `execBatch`. */
+export function batchRaw(db: Db, query: SQL): BatchItem<"sqlite"> {
+  return db.run(query) as BatchItem<"sqlite">;
+}
+
+/**
+ * Runs every statement in one transaction, in order: all of them apply or none
+ * do. D1 has no interactive transactions, so `batch` is the way to get that.
+ */
+export async function execBatch(db: Db, statements: BatchItem<"sqlite">[]): Promise<void> {
+  // Both drivers behind `Db` (D1, and libsql in tests) have `batch`; the shared base type does not.
+  await (db as Db & { batch(items: BatchItem<"sqlite">[]): Promise<unknown> }).batch(statements);
 }
 
 /** Runs a raw read and validates every row against `row`. */

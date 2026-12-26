@@ -132,6 +132,48 @@ describe("tabs, range and status filter", () => {
   });
 });
 
+describe("grids the date range leaves out", () => {
+  const at = (iso: string | null, name = "Grid") => tracker(name, "k", iso, { scheduleFrequency: "monthly" });
+  const list = (rows: TrackerSummary[], now: string, over: Partial<GridListState> = {}) => listGrids(rows, { ...DEFAULT_STATE, ...over }, new Date(now));
+
+  it("on January 1 it says how many there are, and the shortest range that shows them all", () => {
+    const december = [at("2026-12-05T12:00:00Z"), at("2026-12-20T12:00:00Z")];
+    const r = list(december, "2027-01-01T18:00:00Z");
+    expect(r).toMatchObject({ total: 0, older: { count: 2, range: "last_30" } });
+    expect(list(december, "2027-01-01T18:00:00Z", { range: r.older!.range }).total).toBe(2);
+    expect(list([...december, at("2026-10-20T12:00:00Z")], "2027-01-01T18:00:00Z").older).toMatchObject({ count: 3, range: "last_90" });
+    expect(list([...december, at("2026-02-01T12:00:00Z")], "2027-01-01T18:00:00Z").older).toMatchObject({ count: 3, range: "last_365" });
+    expect(list([...december, at("2024-02-01T12:00:00Z")], "2027-01-01T18:00:00Z").older).toMatchObject({ count: 3, range: "all" });
+  });
+  it("switches at midnight where the user is", () => {
+    const zone = process.env.TZ;
+    try {
+      // Midnight on January 1 in each place, in UTC.
+      for (const [tz, midnight] of [["America/New_York", "2027-01-01T05:00:00Z"], ["Pacific/Kiritimati", "2026-12-31T10:00:00Z"], ["Pacific/Pago_Pago", "2027-01-01T11:00:00Z"], ["UTC", "2027-01-01T00:00:00Z"]] as const) {
+        process.env.TZ = tz;
+        const ms = Date.parse(midnight);
+        const last = at(new Date(ms - 1).toISOString()), first = at(midnight);
+        expect(list([last], new Date(ms - 1).toISOString()), tz).toMatchObject({ total: 1, older: null });
+        expect(list([last, first], midnight), tz).toMatchObject({ total: 1, older: { count: 1, before: ms, range: "last_30" } });
+      }
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
+  });
+  it("counts only grids in this tab that match the search and status", () => {
+    const rows = [at("2026-12-05T12:00:00Z", "Acme Dental"), at("2026-12-05T12:00:00Z", "Bright Cafe"), tracker("Acme One", "k", "2026-12-05T12:00:00Z")];
+    expect(list(rows, "2027-01-02T12:00:00Z", { search: "acme" }).older?.count).toBe(1);
+    expect(list(rows, "2027-01-02T12:00:00Z", { search: "nobody" }).older).toBeNull();
+    expect(list(rows, "2027-01-02T12:00:00Z", { status: "failed" }).older).toBeNull();
+  });
+  it("says nothing when none are left out: no grids, never scanned, or all time", () => {
+    expect(list([], "2027-01-01T18:00:00Z").older).toBeNull();
+    expect(list([at(null)], "2027-01-01T18:00:00Z")).toMatchObject({ total: 1, older: null });
+    expect(list([at("2020-01-01T00:00:00Z")], "2027-01-01T18:00:00Z", { range: "all" })).toMatchObject({ total: 1, older: null });
+  });
+});
+
 describe("pagination", () => {
   const many = Array.from({ length: 148 }, (_, i) => tracker(`Biz ${String(i).padStart(3, "0")}`, "k", new Date(Date.UTC(2026, 0, 1) + i * 3_600_000).toISOString()));
 

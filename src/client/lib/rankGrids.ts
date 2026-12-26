@@ -63,6 +63,15 @@ export function rangeStart(range: DateRange, now: Date): number | null {
   }
 }
 
+/** The part of a sentence that says what a range covers: "No grids scanned yet this year". */
+export const RANGE_PHRASE: Record<DateRange, string> = {
+  this_year: "yet this year",
+  last_30: "in the last 30 days",
+  last_90: "in the last 90 days",
+  last_365: "in the last 365 days",
+  all: "yet",
+};
+
 /** By last scan date. A tracker that was never scanned is always in range (it is new, not old). */
 export function inRange(t: Pick<TrackerSummary, "latestScan">, range: DateRange, now: Date): boolean {
   const start = rangeStart(range, now);
@@ -119,6 +128,11 @@ export type GridListResult = {
   total: number;
   /** Per-tab counts after range, search and filter, so the tabs say how many each would show. */
   counts: Record<GridTab, number>;
+  /**
+   * Grids in the current tab that match everything except the date range, so on January 1 "This year"
+   * does not look like lost data. `range` is the shortest one that shows them all. Null when there are none.
+   */
+  older: { count: number; before: number; range: DateRange } | null;
   page: number;
   pageCount: number;
   /** "1–25 of 148", or "0 of 0". */
@@ -128,9 +142,14 @@ export type GridListResult = {
 export function listGrids(trackers: TrackerSummary[], state: GridListState, now: Date, pageSize = PAGE_SIZE): GridListResult {
   const counts: Record<GridTab, number> = { one_time: 0, scheduled: 0 };
   const inTab: TrackerSummary[] = [];
+  const outOfRange: TrackerSummary[] = [];
   for (const t of trackers) {
-    if (!inRange(t, state.range, now) || !matchesStatus(t, state.status) || !matchesSearch(t, state.search)) continue;
+    if (!matchesStatus(t, state.status) || !matchesSearch(t, state.search)) continue;
     const tab = tabOf(t);
+    if (!inRange(t, state.range, now)) {
+      if (tab === state.tab) outOfRange.push(t);
+      continue;
+    }
     counts[tab] += 1;
     if (tab === state.tab) inTab.push(t);
   }
@@ -139,7 +158,16 @@ export function listGrids(trackers: TrackerSummary[], state: GridListState, now:
   const page = Math.min(Math.max(1, Math.floor(state.page) || 1), pageCount);
   const start = (page - 1) * pageSize;
   const rows = sortTrackers(inTab, state.sort, state.dir).slice(start, start + pageSize);
-  return { rows, total, counts, page, pageCount, rangeLabel: pageRangeLabel(start, rows.length, total) };
+  return { rows, total, counts, older: olderGrids(outOfRange, state.range, now), page, pageCount, rangeLabel: pageRangeLabel(start, rows.length, total) };
+}
+
+function olderGrids(hidden: TrackerSummary[], range: DateRange, now: Date): GridListResult["older"] {
+  const before = rangeStart(range, now);
+  if (hidden.length === 0 || before === null) return null;
+  // Early in the year even "Last 30 days" reaches further back than "This year".
+  const longestFirst = DATE_RANGES.map((r) => r.value).sort((a, b) => (rangeStart(a, now) ?? -Infinity) - (rangeStart(b, now) ?? -Infinity));
+  const showsAll = longestFirst.filter((r) => hidden.every((t) => inRange(t, r, now)));
+  return { count: hidden.length, before, range: showsAll[showsAll.length - 1] ?? "all" };
 }
 
 export const pageRangeLabel = (start: number, shown: number, total: number) =>

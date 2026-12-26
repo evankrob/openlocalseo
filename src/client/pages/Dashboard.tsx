@@ -7,10 +7,10 @@ import { rankTier } from "@/shared/rank";
 import { NOT_FOUND_RANK } from "@/shared/metrics";
 import { del, get, isUnanswered, post } from "../lib/api";
 import { cn } from "../lib/cn";
-import { chargeLabel, fmtDateTime, fmtDateUtc } from "../lib/format";
+import { chargeLabel, fmtDate, fmtDateTime, fmtDateUtc } from "../lib/format";
 import {
-  DATE_RANGES, STATUS_FILTERS, gridSizeLabel, isScanning, listGrids, mapsUrl, paramsFromState, rescanConfirmText, searchSync, stateFromParams, toggleSort,
-  type GridListState, type GridTab, type SortDir, type SortKey,
+  DATE_RANGES, RANGE_PHRASE, STATUS_FILTERS, gridSizeLabel, isScanning, listGrids, mapsUrl, paramsFromState, rescanConfirmText, searchSync, stateFromParams, toggleSort,
+  type DateRange, type GridListResult, type GridListState, type GridTab, type SortDir, type SortKey,
 } from "../lib/rankGrids";
 import type { Me, ScanQuote, SkipPreview, TrackerSummary } from "../lib/types";
 import { DemoBadge, DemoBanner, LoadDemoButton } from "../components/Demo";
@@ -56,6 +56,14 @@ async function eachTracker(rows: TrackerSummary[], fn: (t: TrackerSummary) => Pr
     }
   }
   return out;
+}
+
+/** "Last 365 days" in the middle of a button's text. */
+const rangeName = (range: DateRange) => (DATE_RANGES.find((r) => r.value === range)?.label ?? "All time").toLowerCase();
+
+function olderText(older: NonNullable<GridListResult["older"]>, range: DateRange, filtered: boolean) {
+  const when = range === "this_year" ? `before ${fmtDate(new Date(older.before).toISOString())}` : "before that";
+  return `${older.count.toLocaleString()} ${filtered ? "matching " : ""}${older.count === 1 ? "grid was" : "grids were"} last scanned ${when}.`;
 }
 
 export function Dashboard() {
@@ -162,6 +170,12 @@ export function Dashboard() {
   const busy = rescan.isPending || remove.isPending;
 
   const empty = q.data?.length === 0;
+  const filtered = state.search.trim() !== "" || state.status !== "all";
+  const showOlder = () => { if (list.older) update({ range: list.older.range }); };
+  const other = state.tab === "scheduled" ? "one_time" : "scheduled";
+  const otherTab = list.counts[other] > 0 && (
+    <button type="button" className="text-primary underline" onClick={() => update({ tab: other })}>{list.counts[other]} {other === "scheduled" ? "scheduled" : "one time"}</button>
+  );
 
   // Tabs: arrow keys / Home / End move between them and select (roving tabindex).
   const onTabKey = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -311,12 +325,21 @@ export function Dashboard() {
                 ))}
               </tbody>
             </table>
-            {list.total === 0 && (
-              <EmptyState title="No grids match">
-                Try another search, status or date range.{" "}
-                {state.tab === "one_time" && list.counts.scheduled > 0 && <button type="button" className="text-primary underline" onClick={() => update({ tab: "scheduled" })}>{list.counts.scheduled} scheduled</button>}
-                {state.tab === "scheduled" && list.counts.one_time > 0 && <button type="button" className="text-primary underline" onClick={() => update({ tab: "one_time" })}>{list.counts.one_time} one time</button>}
+            {list.total === 0 && (list.older ? (
+              <EmptyState title={`No ${filtered ? "matching grids" : "grids"} scanned ${RANGE_PHRASE[state.range]}`}>
+                <p>{olderText(list.older, state.range, filtered)} Your data is still here.</p>
+                <Button className="mt-3" onClick={showOlder}>Show {rangeName(list.older.range)}</Button>
+                {otherTab && <p className="mt-3">Or see {otherTab}.</p>}
               </EmptyState>
+            ) : (
+              <EmptyState title="No grids match">Try another search, status or date range. {otherTab}</EmptyState>
+            ))}
+            {/* The default range, which nobody picked: say that it leaves grids out. */}
+            {list.total > 0 && list.older && state.range === "this_year" && (
+              <p className="flex flex-wrap items-center gap-x-2 border-t border-border px-5 py-2 text-sm text-muted-foreground">
+                {olderText(list.older, state.range, filtered)}
+                <Button variant="outline" size="sm" onClick={showOlder}>Show {rangeName(list.older.range)}</Button>
+              </p>
             )}
           </div>
           </div>

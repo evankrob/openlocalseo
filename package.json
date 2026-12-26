@@ -8,6 +8,7 @@
     "dev": "vite dev",
     "build": "vite build && tsc --noEmit",
     "preview": "vite preview",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -64,5 +65,18 @@
   "description": "Open-source local SEO map-grid rank tracker on Cloudflare (Workers, D1, Queues, Cron, R2)",
   "engines": {
     "node": ">=22"
+  },
+  "cloudflare": {
+    "bindings": {
+      "DATAFORSEO_API_KEY": {
+        "description": "Base64 of `login:password` from your [DataForSEO API access](https://app.dataforseo.com/api-access) page. No key yet? Enter `none`; it is only read when `DATAFORSEO_MODE` is `live`."
+      },
+      "DATAFORSEO_MODE": {
+        "description": "`mock` (free simulated results, the default) or `live` (real DataForSEO calls, billed to your key)."
+      },
+      "AUTH_MODE": {
+        "description": "Leave `local_noauth`: the copy starts locked. After deploying, put Cloudflare Access in front of it and switch to `cloudflare_access` (README: **After a one-click deploy**)."
+      }
+    }
   }
 }

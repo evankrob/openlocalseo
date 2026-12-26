@@ -144,12 +144,12 @@ export class HttpDataForSeo implements DataForSeoProvider {
     return { items: firstResultItems(task), billing: buildTaskBilling(task) };
   }
 
-  async lookupPlace(placeId: string): Promise<PlaceLookupResult | null> {
+  async lookupPlace(placeId: string): Promise<PlaceLookupResult> {
     const { items, billing } = await this.businessInfo(placeId);
     const item = (Array.isArray(items) ? items[0] : undefined) as Record<string, unknown> | undefined;
     const lat = Number(item?.latitude);
     const lng = Number(item?.longitude);
-    if (!item || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    if (!item || !Number.isFinite(lat) || !Number.isFinite(lng)) return { place: null, billing };
     const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
     return {
       place: { placeId: str(item.place_id), name: str(item.title), address: str(item.address), lat, lng, cid: str(item.cid), category: str(item.category), domain: str(item.domain) },

@@ -217,7 +217,7 @@ claude mcp add --transport http openlocalseo http://localhost:5173/mcp \
 | `get_gbp_profile` | latest Google Business Profile snapshot of a business (rating, reviews, velocity, unanswered, health) and its history; read-only |
 | `list_reviews` | stored Google reviews of a business, newest first, optionally unanswered only; read-only |
 | `list_businesses` | businesses in the workspace (including ones with no tracker yet); read-only |
-| `create_business` | adds a business from its name plus a place ID, a Google Maps link containing one, or an address; coordinates are filled in like the web app (place ID lookup via DataForSEO, else geocoding). A retry with the same place ID (or same name + address) returns the existing business (`created: false`) |
+| `create_business` | adds a business from its name plus a place ID, a Google Maps link containing one, or an address; coordinates are filled in like the web app (place ID lookup via DataForSEO, else geocoding). A retry with the same place ID (or same name + address) returns the existing business (`created: false`), also when two calls arrive at once: the second waits for the first, so one lookup is paid for |
 | `create_tracker` | adds a keyword grid for a business with the web app's defaults (7x7, 5 km, zoom 15, Maps, standard queue, mobile, `en`, depth 20, no schedule, skip water); spends nothing. Same business + same keyword (case-insensitive) returns the existing tracker (`created: false`) |
 | `pause_tracker` / `resume_tracker` | turns a tracker's monthly schedule off / back on (`day` 1-28, default the saved day). A paused tracker can still be scanned with `run_scan` |
 

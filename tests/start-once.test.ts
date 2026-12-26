@@ -124,7 +124,7 @@ describe("creating", () => {
         inner.lookupPlace = async (id) => {
           lookups++;
           const found = await lookup(id);
-          return found && { ...found, billing: { ...found.billing, costUsd: 0.0054 } };
+          return { ...found, billing: { ...found.billing, costUsd: 0.0054 } };
         };
         return inner;
       },

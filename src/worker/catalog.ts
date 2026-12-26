@@ -1,4 +1,4 @@
-import type { DataForSeoProvider } from "./dataforseo/types";
+import type { CallBilling, DataForSeoProvider } from "./dataforseo/types";
 import type { Geocoder } from "./geocode";
 // Businesses and trackers (saved grid configurations).
 import { and, desc, eq, gte, isNull } from "drizzle-orm";
@@ -8,9 +8,10 @@ import { asBusinessId, asTrackerId, type BusinessId, type TrackerId, type Worksp
 import type { BusinessInput, TrackerInput, TrackerPatch } from "@/shared/schemas";
 import { EMPTY_OVERRIDES, NO_EXCLUSION, type BusinessType } from "@/shared/skip/plan";
 import type { Db } from "./db";
-import { apiCalls, businesses, trackers } from "./db/schema";
+import { businesses, trackers } from "./db/schema";
 import { assertNotDemo, assertTrackerNotDemo } from "./demo/guard";
 import { newId } from "./lib";
+import { lookUpOnce, type LookupDeps } from "./place-lookup";
 import { nextMonthlyRun } from "./scans/schedule";
 
 /**
@@ -41,6 +42,8 @@ export async function getBusiness(db: Db, workspaceId: WorkspaceId, id: Business
   return row;
 }
 
+const needsLocation = (input: BusinessInput) => input.lat == null || input.lng == null;
+
 /**
  * Fills in what the user did not type: coordinates (and blank name parts) from
  * the Google place ID via DataForSEO, else coordinates from the address.
@@ -50,7 +53,7 @@ export async function resolveBusinessInput(
   provider: DataForSeoProvider,
   geocode: Geocoder,
   /** Told about the paid place lookup, so its cost is recorded. */
-  onBilled?: (billing: { path: string[]; costUsd: number }) => Promise<void>,
+  onBilled?: (billing: CallBilling) => Promise<void>,
 ): Promise<BusinessInput & { lat: number; lng: number }> {
   if (input.lat != null && input.lng != null) return { ...input, lat: input.lat, lng: input.lng };
   if (!input.placeId && !input.address) {
@@ -58,13 +61,13 @@ export async function resolveBusinessInput(
   }
   if (input.placeId && provider.lookupPlace) {
     const found = await provider.lookupPlace(input.placeId);
-    if (found) await onBilled?.(found.billing);
+    await onBilled?.(found.billing);
+    const p = found.place;
     // Only trust the lookup when Google answered for the exact place ID typed;
     // a related listing's details would silently track the wrong location.
-    if (found && found.place.placeId && found.place.placeId !== input.placeId) {
-      console.warn("business.place-lookup-mismatch", { asked: input.placeId, got: found.place.placeId });
-    } else if (found) {
-      const p = found.place;
+    if (p?.placeId && p.placeId !== input.placeId) {
+      console.warn("business.place-lookup-mismatch", { asked: input.placeId, got: p.placeId });
+    } else if (p) {
       return {
         ...input,
         address: input.address ?? p.address,
@@ -88,7 +91,7 @@ export async function resolveBusinessInput(
   );
 }
 
-type AddBusinessDeps = { db: Db; provider: DataForSeoProvider; now?: () => Date };
+type AddBusinessDeps = LookupDeps;
 type BusinessRow = typeof businesses.$inferSelect;
 
 const oldestFirst = (a: { createdAt: string; id: string }, b: { createdAt: string; id: string }) =>
@@ -102,8 +105,8 @@ export async function addBusiness(deps: AddBusinessDeps, workspaceId: WorkspaceI
 /**
  * The one way a business is added by hand (the form and MCP create_business).
  * `findSame` says which businesses count as this one, oldest first: it is asked
- * before the paid lookup, after it, and after the insert, since the same request
- * can arrive twice at once.
+ * before the paid lookup, again once this call is the one that may pay (see
+ * `lookUpOnce`), and after the insert, since the same request can arrive twice at once.
  */
 export async function addBusinessOnce(
   deps: AddBusinessDeps,
@@ -115,28 +118,25 @@ export async function addBusinessOnce(
   const { db, provider } = deps;
   const [before] = await findSame();
   if (before) return { business: before, created: false };
-  const resolved = await resolveBusinessInput(input, provider, geocode, async (billing) => {
-    await db.insert(apiCalls).values({
-      id: newId(),
-      workspaceId,
-      scanId: null,
-      provider: "dataforseo",
-      mode: provider.mode,
-      path: billing.path.join("/"),
-      taskCount: 1,
-      costUsd: billing.costUsd,
-    });
-  });
-  const [meanwhile] = await findSame();
-  if (meanwhile) return { business: meanwhile, created: false };
-  const business = await createBusiness(db, workspaceId, resolved);
-  // Two at once can both get here: the later one steps back.
-  const [first] = await findSame();
-  if (first && first.id !== business.id) {
-    await db.delete(businesses).where(and(eq(businesses.id, business.id), eq(businesses.workspaceId, workspaceId)));
-    return { business: first, created: false };
-  }
-  return { business, created: true };
+  const save = async (billed?: (billing: CallBilling) => Promise<void>) => {
+    const resolved = await resolveBusinessInput(input, provider, geocode, billed);
+    const [meanwhile] = await findSame();
+    if (meanwhile) return { business: meanwhile, created: false };
+    const business = await createBusiness(db, workspaceId, resolved);
+    // Two at once can both get here: the later one steps back.
+    const [first] = await findSame();
+    if (first && first.id !== business.id) {
+      await db.delete(businesses).where(and(eq(businesses.id, business.id), eq(businesses.workspaceId, workspaceId)));
+      return { business: first, created: false };
+    }
+    return { business, created: true };
+  };
+  if (!input.placeId || !needsLocation(input) || !provider.lookupPlace) return save();
+  const findDone = async () => {
+    const [business] = await findSame();
+    return business && { business, created: false };
+  };
+  return lookUpOnce(deps, workspaceId, input.placeId, findDone, save);
 }
 
 /** Businesses an identical request made moments ago (see REPEAT_WINDOW_MS), oldest first. */

@@ -78,8 +78,8 @@ export interface DataForSeoProvider {
   readonly mode: "mock" | "live";
   /** Collect a queued task. Free: the task was billed when posted. */
   getTask(searchType: SearchType, taskId: string): Promise<TaskOutcome>;
-  /** Google business details for a place ID (one cheap live call); null if unknown. */
-  lookupPlace?(placeId: string): Promise<PlaceLookupResult | null>;
+  /** Google business details for a place ID (one cheap live call). An unknown place is billed too. */
+  lookupPlace?(placeId: string): Promise<PlaceLookupResult>;
   /** Collect a reviews task. Free: it was billed when posted. */
   getReviewsTask(taskId: string): Promise<ReviewsOutcome>;
   /** The calls that spend money. Only reachable with a `SpendAuthorization`. */
@@ -153,7 +153,8 @@ export type PlaceInfo = {
   domain: string | null;
 };
 
-export type PlaceLookupResult = { place: PlaceInfo; billing: CallBilling };
+/** `place` is null when Google does not know the ID, or has no location for it. */
+export type PlaceLookupResult = { place: PlaceInfo | null; billing: CallBilling };
 
 /** DataForSEO accepts at most 100 tasks in one task_post request. */
 export const MAX_TASKS_PER_POST = 100;

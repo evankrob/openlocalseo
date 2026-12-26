@@ -19,7 +19,7 @@ async function setup() {
       const lookup = inner.lookupPlace.bind(inner);
       inner.lookupPlace = async (id) => {
         const found = await lookup(id);
-        return found && { ...found, billing: { ...found.billing, costUsd: 0.0054 } };
+        return { ...found, billing: { ...found.billing, costUsd: 0.0054 } };
       };
       return inner;
     },

@@ -4,7 +4,8 @@
 import { useState } from "react";
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { fmtDate, fmtNum } from "../lib/format";
-import { Button, Card, CardHeader, Table, Td, Th } from "./ui";
+import { NO_TREND } from "../lib/trends";
+import { Button, Card, CardHeader, EmptyState, Table, Td, Th } from "./ui";
 
 export type TrendPoint = { id: string; createdAt: string; atrp: number | null; solv: number | null; arp?: number | null };
 
@@ -44,22 +45,26 @@ function Chart({ title, note, data, field, domain, unit, label, forPrint }: {
         {last && <span className="text-sm tabular-nums">{fmtNum(last.value)}{unit}</span>}
       </div>
       <p className="mb-2 text-xs text-muted-foreground">{note}</p>
-      <div className={forPrint ? "print-chart" : "h-48"} role="img" aria-label={`${title} over time: ${rows.map((r) => `${r.date} ${fmtNum(r.value)}`).join(", ")}`}>
-        {forPrint ? chart : <ResponsiveContainer width="100%" height="100%">{chart}</ResponsiveContainer>}
-      </div>
+      {rows.length === 0 ? <p className="py-8 text-center text-sm text-muted-foreground">{NO_TREND}: no completed scan has this number.</p> : (
+        <div className={forPrint ? "print-chart" : "h-48"} role="img" aria-label={`${title} over time: ${rows.map((r) => `${r.date} ${fmtNum(r.value)}`).join(", ")}`}>
+          {forPrint ? chart : <ResponsiveContainer width="100%" height="100%">{chart}</ResponsiveContainer>}
+        </div>
+      )}
+      {rows.length === 1 && data.length > 1 && <p className="text-xs text-muted-foreground">{NO_TREND}: only one completed scan has this number.</p>}
     </div>
   );
 }
 
-export function TrendCharts({ history }: { history: TrendPoint[] }) {
+/** `note` says what an empty trend is waiting for (see `trendNote`). */
+export function TrendCharts({ history, note }: { history: TrendPoint[]; note: string }) {
   const [table, setTable] = useState(false);
   const data = [...history].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  if (data.length === 0) return null;
+  if (data.length === 0) return <Card><CardHeader title="Trend" /><EmptyState title={NO_TREND}>{note}</EmptyState></Card>;
   return (
     <Card className={table ? undefined : "print-break"}>
       <CardHeader
         title="Trend"
-        description={data.length < 2 ? "Run another scan to see a trend." : `${data.length} completed scans`}
+        description={data.length < 2 ? `${NO_TREND}. ${note}` : `${data.length} completed scans`}
         actions={<Button variant="outline" size="sm" className="no-print" onClick={() => setTable((t) => !t)}>{table ? "Show charts" : "Show table"}</Button>}
       />
       {table ? (

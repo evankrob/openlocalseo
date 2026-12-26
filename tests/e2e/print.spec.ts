@@ -68,7 +68,8 @@ async function openReport(browser: Browser, variant: string, width: number, colo
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   if (variant !== "no scan yet") {
     await expect(page.locator(".rank-pin").first()).toBeVisible();
-    await expect(page.locator("svg.recharts-surface").first()).toBeVisible();
+    // Scans without values get a message in place of each chart.
+    await expect((variant === "no trend data" ? page.getByText("No trend data yet: ").filter({ visible: true }) : page.locator("svg.recharts-surface")).first()).toBeVisible();
   }
   return page;
 }
@@ -143,7 +144,11 @@ for (const width of [390, 1280]) {
       for (const format of ["Letter", "A4"] as const) for (const margin of ["0", "0.4in"]) {
         const { charts, colours: _, ...problems } = await print(page, format, margin);
         expect.soft(problems, `${variant}, ${format}, margin ${margin}`).toEqual(CLEAN);
-        expect.soft(charts, `${variant}: charts`).toBe(variant === "no scan yet" ? 0 : 2);
+        expect.soft(charts, `${variant}: charts`).toBe(["no scan yet", "no trend data"].includes(variant) ? 0 : 2);
+      }
+      if (variant === "no trend data") {
+        await page.emulateMedia({ media: "print" });
+        await expect(page.getByText("No trend data yet: ").filter({ visible: true }), "on paper, once per number").toHaveCount(2);
       }
       await page.context().close();
     }

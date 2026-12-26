@@ -9,6 +9,7 @@ import type { CompetitorSummary, PointResults, ScanMetrics, SkipReason } from ".
 import { DemoBadge, DemoNotice } from "../components/Demo";
 import { ScanView } from "../components/ScanView";
 import { TrendCharts } from "../components/TrendCharts";
+import { trendNote } from "../lib/trends";
 import { Button, Card, EmptyState, LoadError, Select, Spinner } from "../components/ui";
 
 type Report = {
@@ -87,7 +88,8 @@ export function PublicReport() {
             data={{ ...r.scan, business: r.scan.business, competitors: r.competitors, competitorsExpired: r.competitorsExpired, retentionDays: r.retentionDays }}
           />
         ) : <Card><EmptyState title="No completed scan yet" /></Card>}
-        <TrendCharts history={r.history} />
+        {/* The reader cannot start a scan, and a report link does not say when the next one is. */}
+        <TrendCharts history={r.history} note={trendNote(r.history.length, undefined, "scan", new Date())} />
         {r.history.length >= REPORT_HISTORY_LIMIT && <p className="text-xs text-muted-foreground">Trends cover the newest {r.history.length} scans.</p>}
         <p className="text-xs text-muted-foreground">
           Each pin is a search as if a customer were standing at that spot, on a {r.scan?.searchType === "local_finder" ? "Google Local Finder" : "Google Maps"} results list at a fixed zoom. Rank 1 is the top result. Results can differ from what an individual sees because of personalization.

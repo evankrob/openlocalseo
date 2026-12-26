@@ -13,6 +13,7 @@ import { DemoBadge, DemoNotice } from "../components/Demo";
 import { GridPreview } from "../components/GridPreview";
 import { ScanView, OtherListingsNote } from "../components/ScanView";
 import { TrendCharts } from "../components/TrendCharts";
+import { trendNote } from "../lib/trends";
 import { Badge, Button, button, Card, CardHeader, EmptyState, ErrorNote, Field, Input, LoadError, Select, Spinner, Table, Td, Th } from "../components/ui";
 import { statusTone } from "./Dashboard";
 import { PageHeader } from "./shell";
@@ -160,7 +161,7 @@ export function TrackerDetail() {
       {tab === "latest" && scans.data && (latest ? <LatestScan scanId={latest.id} />
         : active ? <Card><EmptyState title="The heatmap will appear here">It loads by itself when the scan finishes.</EmptyState></Card>
         : <Card><EmptyState title="No completed scan yet">Run a scan to see the heatmap.</EmptyState></Card>)}
-      {tab === "history" && scans.data && <History scans={scans.data} />}
+      {tab === "history" && scans.data && <History scans={scans.data} tracker={t} />}
       {tab === "compare" && scans.data && <CompareView scans={completed} />}
       {tab === "points" && <GridPoints tracker={t} onSaved={refresh} />}
       {tab === "share" && <Share trackerId={id} admin={me.workspace.role !== "member"} />}
@@ -181,11 +182,16 @@ function LatestScan({ scanId }: { scanId: string }) {
   );
 }
 
-function History({ scans }: { scans: ScanListItem[] }) {
+function History({ scans, tracker }: { scans: ScanListItem[]; tracker: TrackerSummary }) {
   const completed = scans.filter((s) => s.status === "completed");
+  const coming = {
+    running: scans.some((s) => ACTIVE.includes(s.status)),
+    nextRunAt: tracker.scheduleFrequency === "monthly" ? tracker.nextRunAt : null,
+    canRun: !tracker.business.isDemo,
+  };
   return (
     <div className="space-y-4">
-      <TrendCharts history={completed} />
+      <TrendCharts history={completed} note={trendNote(completed.length, coming, "scan", new Date())} />
       <Card>
         <CardHeader title="Scan history" />
         {scans.length === 0 ? <EmptyState title="No scans yet" /> : (

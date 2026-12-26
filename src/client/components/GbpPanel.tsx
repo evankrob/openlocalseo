@@ -7,7 +7,8 @@ import { Star } from "lucide-react";
 import { useState } from "react";
 import { Line, LineChart, ResponsiveContainer, Tooltip, YAxis } from "recharts";
 import { get, isUnanswered, patch, post } from "../lib/api";
-import { fmtDate, fmtNum, fmtUsd } from "../lib/format";
+import { fmtDate, fmtDateUtc, fmtNum, fmtUsd } from "../lib/format";
+import { NO_TREND, trendNote } from "../lib/trends";
 import type { GbpOverview, GbpQuote, ReviewPage, ReviewView } from "../lib/types";
 import { Badge, Button, Card, CardHeader, EmptyState, ErrorNote, LoadError, Spinner, Stat } from "./ui";
 
@@ -27,9 +28,12 @@ function Stars({ value }: { value: number }) {
 
 const signed = (n: number | null | undefined, digits = 0) => (n == null ? null : `${n > 0 ? "+" : ""}${n.toFixed(digits)}`);
 
-function Sparkline({ history }: { history: GbpOverview["history"] }) {
+function Sparkline({ history, running, nextRunAt }: { history: GbpOverview["history"]; running: boolean; nextRunAt: string | null }) {
   const rows = history.filter((h) => h.rating !== null).map((h) => ({ date: fmtDate(h.takenAt), rating: h.rating as number }));
-  if (rows.length < 2) return <p className="text-xs text-muted-foreground">The rating trend appears after the second snapshot.</p>;
+  if (rows.length < 2) {
+    const note = history.length < 2 ? trendNote(history.length, { running, nextRunAt, canRun: true }, "snapshot", new Date()) : "It needs two snapshots with a rating.";
+    return <p className="text-xs text-muted-foreground">{NO_TREND}. {note}</p>;
+  }
   const values = rows.map((r) => r.rating);
   const lo = Math.max(1, Math.floor((Math.min(...values) - 0.1) * 10) / 10);
   const hi = Math.min(5, Math.ceil((Math.max(...values) + 0.1) * 10) / 10);
@@ -162,7 +166,7 @@ export function GbpPanel({ businessId }: { businessId: string }) {
           </label>
           <p className="text-xs text-muted-foreground">
             Est. {costLabel(overview.data.quote)} per month.{" "}
-            {business.gbpTracking && business.gbpNextRunAt ? `Next snapshot ${fmtDate(business.gbpNextRunAt)}.` : "Off by default: nothing is fetched until you turn this on or refresh."}
+            {business.gbpTracking && business.gbpNextRunAt ? `Next snapshot ${fmtDateUtc(business.gbpNextRunAt)}.` : "Off by default: nothing is fetched until you turn this on or refresh."}
           </p>
         </div>
 
@@ -176,7 +180,7 @@ export function GbpPanel({ businessId }: { businessId: string }) {
               <Stat label="Velocity" value={latest.velocity30d ?? "-"} hint="new reviews per 30 days" />
               <Stat label="Unanswered" value={latest.unansweredLast20 ?? "-"} hint="of the newest 20 reviews" />
             </div>
-            <Sparkline history={history} />
+            <Sparkline history={history} running={running} nextRunAt={business.gbpTracking ? business.gbpNextRunAt : null} />
             <div className="flex flex-wrap items-center gap-2 text-sm">
               <Badge tone={latest.isClaimed ? "success" : "warning"}>{latest.isClaimed === null ? "Claim status unknown" : latest.isClaimed ? "Claimed" : "Not claimed"}</Badge>
               {latest.primaryCategory && <Badge>{latest.primaryCategory}</Badge>}
